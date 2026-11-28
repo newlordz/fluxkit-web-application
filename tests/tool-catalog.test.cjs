@@ -43,9 +43,9 @@ const { tools } = loadSource("config")
 const entries = catalog.catalogTools
 
 test("the catalog exposes one card per merged group and standalone tool", () => {
-  assert.equal(entries.length, 45)
-  assert.equal(new Set(entries.map((entry) => entry.id)).size, 45)
-  assert.equal(entries.filter((entry) => entry.badge).length, 8)
+  assert.equal(entries.length, 31)
+  assert.equal(new Set(entries.map((entry) => entry.id)).size, 31)
+  assert.equal(entries.filter((entry) => entry.badge).length, 14)
 })
 
 test("merged cards carry their group label, blurb and badge", () => {
@@ -80,13 +80,50 @@ test("merged cards carry their group label, blurb and badge", () => {
   const studio = entries.find((entry) => entry.id === "qr")
   assert.equal(studio.name, "QR Code Studio")
   assert.equal(studio.badge, undefined)
+
+  const optimize = entries.find((entry) => entry.id === "compress")
+  assert.equal(optimize.name, "Compress & Optimize")
+  assert.equal(optimize.badge, "4 TOOLS")
+  assert.deepEqual(
+    Array.from(optimize.memberIds),
+    ["compress", "merge-compress", "split-compress", "convert-compress"],
+  )
+
+  const docAi = entries.find((entry) => entry.id === "summarize")
+  assert.equal(docAi.name, "Document AI")
+  assert.equal(docAi.badge, "5 TOOLS")
+  assert.deepEqual(
+    Array.from(docAi.memberIds),
+    ["summarize", "ask", "keywords", "sentiment", "compare"],
+  )
+
+  const edit = entries.find((entry) => entry.id === "edit-pdf")
+  assert.equal(edit.name, "Edit & Sign PDF")
+  assert.equal(edit.badge, "3 TOOLS")
+  assert.deepEqual(Array.from(edit.memberIds), ["edit-pdf", "sign-pdf", "watermark"])
+
+  const privacy = entries.find((entry) => entry.id === "redact-pdf")
+  assert.equal(privacy.name, "PDF Privacy")
+  assert.deepEqual(
+    Array.from(privacy.memberIds),
+    ["redact-pdf", "password", "metadata-pdf"],
+  )
+
+  const writing = entries.find((entry) => entry.id === "rewrite")
+  assert.equal(writing.name, "AI Writing")
+  assert.deepEqual(Array.from(writing.memberIds), ["rewrite", "email", "humanizer"])
+
+  const create = entries.find((entry) => entry.id === "text-pdf")
+  assert.equal(create.name, "Create a PDF")
+  assert.equal(create.badge, "2 TOOLS")
+  assert.deepEqual(Array.from(create.memberIds), ["text-pdf", "markdown-pdf"])
 })
 
 test("standalone tools keep their own name and members", () => {
-  const compress = entries.find((entry) => entry.id === "compress")
-  assert.equal(compress.name, "Compress PDF")
-  assert.equal(compress.badge, undefined)
-  assert.deepEqual(Array.from(compress.memberIds), ["compress"])
+  const zip = entries.find((entry) => entry.id === "zip")
+  assert.equal(zip.name, "ZIP and Unzip")
+  assert.equal(zip.badge, undefined)
+  assert.deepEqual(Array.from(zip.memberIds), ["zip"])
 })
 
 test("every tool id maps to a visible catalog card", () => {
@@ -100,5 +137,10 @@ test("every tool id maps to a visible catalog card", () => {
   assert.equal(catalog.catalogIdFor("qr-vcard"), "qr-scanner")
   assert.equal(catalog.catalogIdFor("visitor-pass"), "qr-scanner")
   assert.equal(catalog.catalogIdFor("qr"), "qr")
+  assert.equal(catalog.catalogIdFor("merge-compress"), "compress")
+  assert.equal(catalog.catalogIdFor("ask"), "summarize")
+  assert.equal(catalog.catalogIdFor("sign-pdf"), "edit-pdf")
+  assert.equal(catalog.catalogIdFor("humanizer"), "rewrite")
+  assert.equal(catalog.catalogIdFor("markdown-pdf"), "text-pdf")
   assert.equal(catalog.catalogIdFor("compress"), "compress")
 })

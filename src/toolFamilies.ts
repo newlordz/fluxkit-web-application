@@ -40,6 +40,48 @@ export const TOOL_FAMILIES: readonly ToolFamily[] = [
       "Scan a code, or create contact, event, visitor-pass, and batch QR codes — five tools in one workspace.",
     members: ["qr-scanner", "qr-vcard", "qr-event", "qr-batch", "visitor-pass"],
   },
+  {
+    id: "compress-pipeline",
+    label: "Compress & Optimize",
+    description:
+      "Shrink a PDF, or merge, split, and convert files straight into a smaller result — four ways to finish with a lighter file.",
+    members: ["compress", "merge-compress", "split-compress", "convert-compress"],
+  },
+  {
+    id: "document-ai",
+    label: "Document AI",
+    description:
+      "Summarize a document, ask it questions, pull out keywords, read the sentiment, or compare two texts — all from one workspace.",
+    members: ["summarize", "ask", "keywords", "sentiment", "compare"],
+  },
+  {
+    id: "edit-sign",
+    label: "Edit & Sign PDF",
+    description:
+      "Change the text in a PDF, add your signature, or stamp a watermark — one place for every final edit.",
+    members: ["edit-pdf", "sign-pdf", "watermark"],
+  },
+  {
+    id: "pdf-privacy",
+    label: "PDF Privacy",
+    description:
+      "Black out sensitive content, mark a password lock, or clear document metadata before you share it.",
+    members: ["redact-pdf", "password", "metadata-pdf"],
+  },
+  {
+    id: "ai-writing",
+    label: "AI Writing",
+    description:
+      "Rewrite a passage, draft an email, or smooth out your writing — three writing helpers in one workspace.",
+    members: ["rewrite", "email", "humanizer"],
+  },
+  {
+    id: "create-pdf",
+    label: "Create a PDF",
+    description:
+      "Turn plain text or a Markdown/HTML document into a clean, downloadable PDF.",
+    members: ["text-pdf", "markdown-pdf"],
+  },
 ]
 
 const FAMILY_BY_MEMBER = new Map<string, ToolFamily>()
