@@ -32,7 +32,7 @@ function sourceLoader(
   function load(name) {
     const full = path.resolve("src", name)
     if (cache.has(full)) return cache.get(full)
-    const filename = fs.existsSync(full + ".tsx") ? full + ".tsx" : full + ".ts"
+    const filename = fs.existsSync(full) ? full : fs.existsSync(full + ".tsx") ? full + ".tsx" : full + ".ts"
     const exports = {}
     cache.set(full, exports)
     let code = ts.transpileModule(fs.readFileSync(filename, "utf8"), {

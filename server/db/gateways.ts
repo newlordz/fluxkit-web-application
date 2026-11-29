@@ -71,16 +71,25 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       // Writes previously accepted any caller's payload and could overwrite gateway keys.
       const actor = await requireAdmin(req)
       if (!actor) return json(res, 401, { ok: false, error: "Administrator sign-in required" })
+      if (actor.role !== "admin") {
+        return json(res, 403, { ok: false, error: "Root administrator access is required to change payment credentials." })
+      }
 
-      const body = await readBody(req)
+      const body = await readBody(req, 1024 * 1024)
       const incoming = Array.isArray(body?.gateways) ? body.gateways : null
       if (!incoming) return json(res, 400, { ok: false, error: "Invalid payload: gateways array required" })
 
       for (const gw of incoming) {
         if (!gw?.id) continue
-        // A masked value coming back from the UI means "unchanged".
-        const keepSecret = typeof gw.secretKey === "string" && gw.secretKey.includes("••••")
-        const keepWebhook = typeof gw.webhookSecret === "string" && gw.webhookSecret.includes("••••")
+        // A masked value coming back from the UI means "unchanged", and so does a
+        // blank one: the browser never holds the plaintext secret, so an empty
+        // field must not erase a key that is already working.
+        const keepSecret =
+          !gw.secretKey ||
+          (typeof gw.secretKey === "string" && gw.secretKey.includes("••••"))
+        const keepWebhook =
+          !gw.webhookSecret ||
+          (typeof gw.webhookSecret === "string" && gw.webhookSecret.includes("••••"))
         await query(
           `insert into payment_gateways
              (id, name, description, enabled, mode, public_key, secret_key, webhook_secret,
@@ -126,7 +135,15 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         actor.id,
         "gateways.update",
         "payment_gateways",
-        JSON.stringify({ count: incoming.length }),
+        JSON.stringify({
+          count: incoming.length,
+          credentialsChanged: incoming.some(
+            (gw: any) =>
+              gw?.id &&
+              ((typeof gw.secretKey === "string" && gw.secretKey && !gw.secretKey.includes("••••")) ||
+                (typeof gw.webhookSecret === "string" && gw.webhookSecret && !gw.webhookSecret.includes("••••"))),
+          ),
+        }),
       ])
 
       const rows = await query<GatewayRow>(

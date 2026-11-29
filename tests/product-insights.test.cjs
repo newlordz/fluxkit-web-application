@@ -78,7 +78,27 @@ function createResponse() {
 function createInsightsDb() {
   const events = []
   const feedback = []
+  const rateLimits = new Map()
+  const statements = []
   const sql = async (text, params = []) => {
+    statements.push(text)
+    if (text.includes("insert into auth_rate_limits")) {
+      const attempts = (rateLimits.get(params[0]) || 0) + 1
+      rateLimits.set(params[0], attempts)
+      return [{ attempts }]
+    }
+    if (text.includes("delete from funnel_events where created_at")) {
+      for (let index = events.length - 1; index >= 0; index -= 1) {
+        if (Date.now() - events[index].created_at >= 90 * 86_400_000) events.splice(index, 1)
+      }
+      return []
+    }
+    if (text.includes("delete from product_feedback where created_at")) {
+      for (let index = feedback.length - 1; index >= 0; index -= 1) {
+        if (Date.now() - feedback[index].created_at >= 90 * 86_400_000) feedback.splice(index, 1)
+      }
+      return []
+    }
     if (text.includes("pg_advisory_xact_lock")) return [{}]
     if (text.includes("select 1 from funnel_events where visit_id = $1 and sequence = $2")) {
       return events.some((event) => event.visit_id === params[0] && event.sequence === params[1]) ? [{}] : []
@@ -146,26 +166,48 @@ function createInsightsDb() {
     }
     throw new Error(`Unexpected SQL: ${text}`)
   }
-  return { events, feedback, transact: async (run) => run(sql) }
+  return { events, feedback, rateLimits, statements, transact: async (run) => run(sql) }
 }
 
 function createInsightsHandler(db, admin = null) {
-  return loadModule("server/db/insights.ts", {}, {
-    "../_lib/db.ts": {
-      cors() {},
-      noStore: undefined,
-      json: (res, status, payload) => res.status(status).end(JSON.stringify(payload)),
-      readBody: async (req) => req.body,
-      transact: db.transact,
+  return loadModule(
+    "server/db/insights.ts",
+    { process: { env: { INSIGHTS_SECRET: "product-insights-test-secret" } } },
+    {
+      "../_lib/db.ts": {
+        cors() {},
+        noStore: undefined,
+        json: (res, status, payload) => res.status(status).end(JSON.stringify(payload)),
+        readBody: async (req) => req.body,
+        transact: db.transact,
+      },
+      "../_lib/auth.ts": { requireAdmin: async () => admin },
     },
-    "../_lib/auth.ts": { requireAdmin: async () => admin },
-  }).default
+  ).default
 }
 
-async function post(handler, body) {
+async function post(handler, body, headers = {}) {
   const res = createResponse()
-  await handler({ method: "POST", body }, res)
+  await handler(
+    {
+      method: "POST",
+      body,
+      headers: {
+        "x-vercel-forwarded-for": "203.0.113.10",
+        "user-agent": "product-insights-test",
+        ...headers,
+      },
+    },
+    res,
+  )
   return { status: res.statusCode, payload: res.payload }
+}
+
+async function issueVisitToken(handler, id = visitId, headers = {}) {
+  const result = await post(handler, { action: "visit", visitId: id }, headers)
+  assert.equal(result.status, 200)
+  assert.match(result.payload.visitToken, /^v1\./)
+  return result.payload.visitToken
 }
 
 const visitId = "123e4567-e89b-42d3-a456-426614174000"
@@ -198,15 +240,24 @@ test("insights tool allowlist stays aligned with the product catalog", () => {
 
 test("telemetry sends only exact anonymous payloads and survives a failed request", async () => {
   const requests = []
-  let failNext = true
+  let downloads = 0
   const telemetry = loadModule("src/privacyTelemetry.ts", {
     fetch: async (url, options) => {
-      requests.push({ url, options, body: JSON.parse(options.body) })
-      if (failNext) {
-        failNext = false
+      const body = JSON.parse(options.body)
+      requests.push({ url, options, body })
+      if (body.action === "visit") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            visitToken: `v1.${body.visitId}.${new Date().toISOString().slice(0, 10).replace(/-/g, "")}.test-signature`,
+          }),
+        }
+      }
+      if (body.stage === "download_started" && (downloads += 1) === 2) {
         throw new Error("offline")
       }
-      return { ok: true }
+      return { ok: true, status: 200 }
     },
   })
 
@@ -219,7 +270,8 @@ test("telemetry sends only exact anonymous payloads and survives a failed reques
   assert.equal(await telemetry.submitProductFeedback("works-well", "merge-pdf"), true)
   await new Promise(setImmediate)
 
-  assert.equal(requests.length, 6)
+  assert.equal(requests.length, 7)
+  assert.deepEqual(requests[0].body, { action: "visit", visitId: requests[0].body.visitId })
   assert.deepEqual(requests.map((request) => request.body.stage).filter(Boolean), [
     "tool_opened",
     "file_added",
@@ -233,10 +285,16 @@ test("telemetry sends only exact anonymous payloads and survives a failed reques
     assert.equal(request.options.referrerPolicy, "no-referrer")
     assert.equal(request.options.cache, "no-store")
     assert.match(request.body.visitId, /^[0-9a-f-]{36}$/)
-    assert.equal(Object.keys(request.body).length, request.body.stage ? 4 : 3)
+    if (request.body.action === "visit") {
+      assert.deepEqual(Object.keys(request.body).sort(), ["action", "visitId"])
+      assert.equal(request.options.headers["X-Visit-Token"], undefined)
+    } else {
+      assert.match(request.options.headers["X-Visit-Token"], /^v1\./)
+      assert.equal(Object.keys(request.body).length, request.body.stage ? 4 : 3)
+    }
   }
-  assert.deepEqual(Object.keys(requests[0].body).sort(), ["sequence", "stage", "toolId", "visitId"])
-  assert.deepEqual(Object.keys(requests[5].body).sort(), ["sentiment", "toolId", "visitId"])
+  assert.deepEqual(Object.keys(requests[1].body).sort(), ["sequence", "stage", "toolId", "visitId"])
+  assert.deepEqual(Object.keys(requests[6].body).sort(), ["sentiment", "toolId", "visitId"])
 })
 
 test("disabled telemetry performs no network requests", async () => {
@@ -257,32 +315,36 @@ test("disabled telemetry performs no network requests", async () => {
 test("funnel API enforces stage order, deduplicates, and caps daily events", async () => {
   const db = createInsightsDb()
   const handler = createInsightsHandler(db)
+  const orderedToken = await issueVisitToken(handler, otherVisitId)
 
-  assert.equal((await post(handler, funnel("file_added", 1, otherVisitId))).status, 409)
+  assert.equal((await post(handler, funnel("file_added", 1, otherVisitId), { "x-visit-token": orderedToken })).status, 409)
+  const token = await issueVisitToken(handler)
   for (const [index, stage] of ["tool_opened", "file_added", "result_ready", "download_started"].entries()) {
-    assert.equal((await post(handler, funnel(stage, index + 1))).status, 200)
+    assert.equal((await post(handler, funnel(stage, index + 1), { "x-visit-token": token })).status, 200)
   }
-  assert.equal((await post(handler, funnel("result_ready", 3))).status, 200)
+  assert.equal((await post(handler, funnel("result_ready", 3), { "x-visit-token": token })).status, 200)
   assert.equal(db.events.length, 4)
 
   const cappedVisit = "123e4567-e89b-42d3-a456-426614174002"
+  const cappedToken = await issueVisitToken(handler, cappedVisit)
   for (let sequence = 1; sequence <= 100; sequence += 1) {
-    assert.equal((await post(handler, funnel("tool_opened", sequence, cappedVisit))).status, 200)
+    assert.equal((await post(handler, funnel("tool_opened", sequence, cappedVisit), { "x-visit-token": cappedToken })).status, 200)
   }
-  assert.equal((await post(handler, funnel("tool_opened", 101, cappedVisit))).status, 429)
-  assert.equal((await post(handler, funnel("tool_opened", 100, cappedVisit))).status, 200)
+  assert.equal((await post(handler, funnel("tool_opened", 101, cappedVisit), { "x-visit-token": cappedToken })).status, 429)
+  assert.equal((await post(handler, funnel("tool_opened", 100, cappedVisit), { "x-visit-token": cappedToken })).status, 200)
 })
 
 test("feedback API accepts fixed sentiments only and caps daily submissions", async () => {
   const db = createInsightsDb()
   const handler = createInsightsHandler(db)
-  assert.equal((await post(handler, { ...feedbackPayload(), message: "private details" })).status, 400)
-  assert.equal((await post(handler, { ...feedbackPayload(), sentiment: "other" })).status, 400)
+  const token = await issueVisitToken(handler)
+  assert.equal((await post(handler, { ...feedbackPayload(), message: "private details" }, { "x-visit-token": token })).status, 400)
+  assert.equal((await post(handler, { ...feedbackPayload(), sentiment: "other" }, { "x-visit-token": token })).status, 400)
 
   for (let index = 0; index < 5; index += 1) {
-    assert.equal((await post(handler, feedbackPayload())).status, 200)
+    assert.equal((await post(handler, feedbackPayload(), { "x-visit-token": token })).status, 200)
   }
-  assert.equal((await post(handler, feedbackPayload())).status, 429)
+  assert.equal((await post(handler, feedbackPayload(), { "x-visit-token": token })).status, 429)
   assert.equal(db.feedback.length, 5)
 })
 
@@ -296,12 +358,17 @@ test("insights skips guest telemetry when the optional schema is absent", async 
     },
   }
   const handler = createInsightsHandler(db)
+  const token = await issueVisitToken(createInsightsHandler(createInsightsDb()))
 
-  assert.deepEqual(await post(handler, funnel("tool_opened", 1)), {
+  assert.deepEqual(await post(handler, funnel("tool_opened", 1), { "x-visit-token": token }), {
     status: 200,
     payload: { ok: true, skipped: true },
   })
-  assert.deepEqual(await post(handler, feedbackPayload()), {
+  assert.deepEqual(await post(handler, feedbackPayload(), { "x-visit-token": token }), {
+    status: 200,
+    payload: { ok: true, skipped: true },
+  })
+  assert.deepEqual(await post(handler, { action: "visit", visitId }), {
     status: 200,
     payload: { ok: true, skipped: true },
   })
@@ -322,10 +389,11 @@ test("insights aggregates require an administrator and expose no raw event rows"
   assert.equal(db.events.length, 0)
 
   const handler = createInsightsHandler(db, { id: "admin", role: "admin" })
+  const token = await issueVisitToken(handler)
   for (const [index, stage] of ["tool_opened", "file_added", "result_ready", "download_started"].entries()) {
-    assert.equal((await post(handler, funnel(stage, index + 1))).status, 200)
+    assert.equal((await post(handler, funnel(stage, index + 1), { "x-visit-token": token })).status, 200)
   }
-  assert.equal((await post(handler, feedbackPayload())).status, 200)
+  assert.equal((await post(handler, feedbackPayload(), { "x-visit-token": token })).status, 200)
 
   const res = createResponse()
   await handler({ method: "GET" }, res)
@@ -339,6 +407,57 @@ test("insights aggregates require an administrator and expose no raw event rows"
   assert.equal(res.payload.feedback["works-well"], 1)
   assert.equal(res.payload.tools[0].toolId, "merge-pdf")
   assert.doesNotMatch(JSON.stringify(res.payload), /visitId|visit_id|filename|content|email|token/i)
+})
+
+test("visitor tokens are required, tamper-proof, and bound to the requesting client", async () => {
+  const db = createInsightsDb()
+  const handler = createInsightsHandler(db)
+
+  assert.equal((await post(handler, funnel("tool_opened", 1))).status, 401)
+  const token = await issueVisitToken(handler)
+  assert.equal((await post(handler, funnel("tool_opened", 1), { "x-visit-token": `${token}x` })).status, 401)
+  assert.equal(
+    (await post(handler, funnel("tool_opened", 1), {
+      "x-visit-token": token,
+      "x-vercel-forwarded-for": "203.0.113.11",
+    })).status,
+    401,
+  )
+  assert.equal(
+    (await post(handler, funnel("tool_opened", 1, otherVisitId), { "x-visit-token": token })).status,
+    401,
+  )
+  assert.equal(
+    (await post(handler, funnel("tool_opened", 1), {
+      "x-visit-token": token,
+      "user-agent": "rotated-client-agent",
+      "x-forwarded-for": "203.0.113.99",
+    })).status,
+    200,
+  )
+  assert.equal(db.events.length, 1)
+})
+
+test("visitor issuance is atomically limited per client identity", async () => {
+  const handler = createInsightsHandler(createInsightsDb())
+  for (let index = 0; index < 100; index += 1) {
+    assert.equal((await post(handler, { action: "visit", visitId }, { "user-agent": `rotating-agent-${index}` })).status, 200)
+  }
+  assert.equal((await post(handler, { action: "visit", visitId }, { "user-agent": "another-agent" })).status, 429)
+  assert.equal(
+    (await post(handler, { action: "visit", visitId }, { "x-vercel-forwarded-for": "203.0.113.12" })).status,
+    200,
+  )
+})
+
+test("insight writes enforce retention without runtime schema changes", async () => {
+  const db = createInsightsDb()
+  const handler = createInsightsHandler(db)
+  const token = await issueVisitToken(handler)
+  assert.equal((await post(handler, funnel("tool_opened", 1), { "x-visit-token": token })).status, 200)
+  assert.ok(db.statements.some((text) => /delete from funnel_events where created_at < now\(\) - interval '90 days'/i.test(text)))
+  assert.ok(db.statements.some((text) => /delete from product_feedback where created_at < now\(\) - interval '90 days'/i.test(text)))
+  assert.ok(db.statements.every((text) => !/alter\s+table/i.test(text)))
 })
 
 test("insights migration is default-deny and the API remains at twelve functions", () => {

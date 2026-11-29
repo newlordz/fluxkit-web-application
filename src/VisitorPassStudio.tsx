@@ -41,7 +41,7 @@ import {
 import { useNotify } from "./Notifications"
 import { getCurrentUser, type UserAccount } from "./authService"
 import { getToolPaymentStatus } from "./adminService"
-import { fetchVisitorLog, pushVisitorLogChanges } from "./visitorService"
+import { fetchVisitorLog, pushVisitorLogChanges, readVisitorLogCache, writeVisitorLogCache } from "./visitorService"
 
 export type BadgeFormat = "cr80" | "clip" | "mobile" | "a4"
 
@@ -280,6 +280,8 @@ export default function VisitorPassStudio({
 
   const [visitorLog, setVisitorLog] = useState<VisitorRecord[]>([])
 
+  const cacheUserId = currentUser?.id || getCurrentUser()?.id || ""
+
   const [logSearchQuery, setLogSearchQuery] = useState("")
 
   const [statusFilter, setStatusFilter] = useState<string>("All")
@@ -335,7 +337,7 @@ export default function VisitorPassStudio({
     notify("Visitor form cleared.", "info")
   }
 
-  // Visitor records contain personal data, so the offline copy is scoped to this tab.
+  // Visitor records contain personal data, so the offline copy is scoped to this account and tab.
   useEffect(() => {
     let cancelled = false
     try {
@@ -351,10 +353,7 @@ export default function VisitorPassStudio({
         setVisitorLog(remote.records)
 
         try {
-          sessionStorage.setItem(
-            "masterfilepro_visitor_log",
-            JSON.stringify(remote.records),
-          )
+          writeVisitorLogCache(cacheUserId, remote.records)
         } catch {
           /* ignore */
         }
@@ -363,10 +362,10 @@ export default function VisitorPassStudio({
       }
 
       try {
-        const stored = sessionStorage.getItem("masterfilepro_visitor_log")
+        const stored = readVisitorLogCache(cacheUserId)
 
         if (stored) {
-          setVisitorLog(JSON.parse(stored))
+          setVisitorLog(stored)
         } else {
           // Seed default high-quality corporate records
 
@@ -506,10 +505,7 @@ export default function VisitorPassStudio({
 
           setVisitorLog(initialLog)
 
-          sessionStorage.setItem(
-            "masterfilepro_visitor_log",
-            JSON.stringify(initialLog),
-          )
+          writeVisitorLogCache(cacheUserId, initialLog)
         }
       } catch {
         // Local storage fallback
@@ -519,14 +515,10 @@ export default function VisitorPassStudio({
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [cacheUserId])
 
   const writeLocalLog = (records: VisitorRecord[]) => {
-    try {
-      sessionStorage.setItem("masterfilepro_visitor_log", JSON.stringify(records))
-    } catch {
-      /* ignore */
-    }
+    writeVisitorLogCache(cacheUserId, records)
   }
 
   // Save log whenever updated
@@ -1335,14 +1327,31 @@ export default function VisitorPassStudio({
       <div className="visitor-header no-print">
         <div className="visitor-header-left">
           {navigate && (
-            <button
-              type="button"
-              className="text-button"
-              onClick={() => navigate("all")}
-              aria-label="Back to tools directory"
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "16px",
+                flexWrap: "wrap",
+              }}
             >
-              <ChevronLeft size={16} /> All tools
-            </button>
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => navigate("qr-tools")}
+                aria-label="Back to QR tools"
+              >
+                <ChevronLeft size={16} /> QR tools
+              </button>
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => navigate("all")}
+                aria-label="Back to tools directory"
+              >
+                All tools
+              </button>
+            </div>
           )}
           <div
             className="eyebrow"

@@ -28,6 +28,7 @@ interface GeminiExtractionOptions {
   sleep?: (milliseconds: number) => Promise<void>
   now?: () => number
   health?: Map<string, number>
+  beforeCall?: (model: string, attempt: number) => Promise<string>
   onCall?: (status: "success" | "error") => void | Promise<void>
 }
 
@@ -257,9 +258,12 @@ export async function extractImageTableWithGemini(
     if ((health.get(model) || 0) > now()) continue
 
     for (let attempt = 1; attempt <= 2; attempt++) {
+      const apiKey = options.beforeCall
+        ? await options.beforeCall(model, attempts + 1)
+        : input.apiKey
       attempts++
       try {
-        const table = await requestModel(model, input.imageBase64, input.mimeType, input.apiKey, {
+        const table = await requestModel(model, input.imageBase64, input.mimeType, apiKey, {
           fetchImpl,
           timeoutMs,
         })

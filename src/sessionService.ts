@@ -7,6 +7,7 @@ export interface ServerSession {
   token: string
   expiresAt: string
   mustResetPassword?: boolean
+  verificationSent?: boolean
   user: {
     id: string
     email: string
@@ -16,10 +17,50 @@ export interface ServerSession {
     proStatus: "none" | "pending" | "active"
     unlockedTools: string[]
     provider: "email" | "google"
+    emailVerified?: boolean
   }
 }
 
 const LEGACY_TOKEN_KEY = TOKEN_KEY
+
+/**
+ * Entitlements cached in storage are display data, not proof: a visitor can edit
+ * sessionStorage. Paid and admin access therefore also requires a session the
+ * server confirmed during this page load, and the verified entitlements are
+ * fingerprinted so a later edit to the cached tier or role stops matching. The
+ * marker lives only in memory, so a forged record cannot reproduce it on reload.
+ */
+type VerifiedEntitlements = {
+  id?: string
+  role?: string
+  subscriptionTier?: string
+  proStatus?: string
+  unlockedTools?: string[]
+}
+
+let verifiedFingerprint: string | null = null
+
+function entitlementFingerprint(user: VerifiedEntitlements): string {
+  return JSON.stringify([
+    user.id || "",
+    user.role || "",
+    user.subscriptionTier || "",
+    user.proStatus || "",
+    [...(user.unlockedTools || [])].sort(),
+  ])
+}
+
+export function markSessionVerified(user: VerifiedEntitlements | null): void {
+  verifiedFingerprint = user ? entitlementFingerprint(user) : null
+}
+
+export function isSessionVerified(user: VerifiedEntitlements | null | undefined): boolean {
+  return Boolean(user && verifiedFingerprint) && verifiedFingerprint === entitlementFingerprint(user!)
+}
+
+export function clearSessionVerification(): void {
+  verifiedFingerprint = null
+}
 
 function getTokenStore(): Storage | null {
   try {
@@ -100,19 +141,23 @@ export async function serverSignIn(
   email: string,
   password: string,
 ): Promise<ServerSession | null> {
+  let data: any
   try {
     const res = await fetch("/api/auth/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email, password }),
     })
-    const data = await res.json().catch(() => null)
-    if (!res.ok || !data?.ok || !data?.token) return null
-    setSessionToken(data.token)
-    return data as ServerSession
+    data = await res.json().catch(() => null)
   } catch {
     return null
   }
+  if (!data?.ok || !data?.token) {
+    if (data?.code === "password_reset_required") throw new Error(data.error)
+    return null
+  }
+  setSessionToken(data.token)
+  return data as ServerSession
 }
 
 /** Creates the account server-side; browser-local credentials never authenticate. */
@@ -200,6 +245,18 @@ export async function serverConfirmPasswordReset(
   return postJson("/api/auth/reset-confirm", { email, code, newPassword })
 }
 
+export async function serverVerifyEmail(
+  email: string,
+  code: string,
+): Promise<{ ok: boolean; message?: string; error?: string } | null> {
+  return postJson("/api/auth/verify-email", { email, code })
+}
+
+export async function serverResendVerification(): Promise<{ ok: boolean; message?: string; error?: string } | null> {
+  if (!getSessionToken()) return null
+  return postJson("/api/auth/resend-verification", {}, authHeaders())
+}
+
 async function postJson<T>(
   path: string,
   payload: unknown,
@@ -228,7 +285,10 @@ export type SessionCheck = { state: "none" } | { state: "offline" } | {
  */
 export async function verifySession(): Promise<SessionCheck> {
   const token = getSessionToken()
-  if (!token) return { state: "none" }
+  if (!token) {
+    clearSessionVerification()
+    return { state: "none" }
+  }
 
   try {
     const res = await fetch("/api/auth/session", {
@@ -236,12 +296,15 @@ export async function verifySession(): Promise<SessionCheck> {
     })
     if (res.ok) {
       const data = await res.json().catch(() => null)
-      if (data?.ok && data.user)
+      if (data?.ok && data.user) {
+        markSessionVerified(data.user)
         return { state: "valid", session: data as ServerSession }
+      }
     } else if (res.status !== 401 && res.status !== 403) {
       return { state: "offline" }
     }
     clearSessionToken()
+    clearSessionVerification()
     return { state: "expired" }
   } catch {
     return { state: "offline" }

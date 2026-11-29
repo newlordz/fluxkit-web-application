@@ -4,6 +4,7 @@ const fs = require("node:fs")
 const path = require("node:path")
 const ts = require("typescript")
 const vm = require("node:vm")
+const JSZip = require("jszip")
 
 /**
  * Loads a TypeScript serverless handler from source and executes it in a VM.
@@ -93,6 +94,7 @@ function createStubs({ admin, rows = [], prices = [], paymentRows = [], gateway 
     query: async (sql, params) => {
       calls.push({ sql, params })
       if (/from payment_gateways/i.test(sql)) return rows
+      if (/from api_keys/i.test(sql)) return rows
       if (/from payments/i.test(sql)) return paymentRows
       // The plan prices the checkout is measured against.
       if (/from tools/i.test(sql)) return prices
@@ -209,6 +211,7 @@ const GATEWAY_ROWS = [
 ]
 
 const ADMIN = { id: "usr_admin", role: "admin" }
+const SUB_ADMIN = { id: "usr_sub_admin", role: "sub-admin" }
 
 // ---------------------------------------------------------------------------
 // /api/db/gateways
@@ -322,6 +325,83 @@ test("API Gateways: POST /api/db/gateways rejects a non-admin writer", async () 
   assert.equal(s.calls.length, 0, "a rejected write must not touch the database")
 })
 
+test("API Gateways: sub-admins can read masked settings but cannot write credentials", async () => {
+  const read = createStubs({ admin: SUB_ADMIN, rows: GATEWAY_ROWS })
+  const readHandler = loadHandler("server/db/gateways.ts", {
+    "../_lib/db.ts": read.db,
+    "../_lib/auth.ts": read.auth,
+  })
+  const get = createMockReqRes({ method: "GET" })
+  await readHandler(get.req, get.res)
+  assert.equal(get.res._getStatus(), 200)
+  assert.equal(get.res._getData().gateways[0].hasSecretKey, true)
+  assert.ok(!JSON.stringify(get.res._getData()).includes(GATEWAY_ROWS[0].secret_key))
+
+  const write = createStubs({ admin: SUB_ADMIN, rows: GATEWAY_ROWS })
+  const writeHandler = loadHandler("server/db/gateways.ts", {
+    "../_lib/db.ts": write.db,
+    "../_lib/auth.ts": write.auth,
+  })
+  const post = createMockReqRes({
+    method: "POST",
+    body: { gateways: [{ id: "paystack", secretKey: "sk_test_stolen_key" }] },
+  })
+  await writeHandler(post.req, post.res)
+  assert.equal(post.res._getStatus(), 403)
+  assert.equal(write.calls.length, 0)
+})
+
+// ---------------------------------------------------------------------------
+// /api/db/apis
+// ---------------------------------------------------------------------------
+
+const API_POOL_ROWS = [
+  {
+    id: "ilovepdf-cloud",
+    name: "iLovePDF Cloud",
+    provider: "ilovepdf",
+    category: "pdf",
+    priority: 1,
+    enabled: true,
+    description: null,
+    dashboard_url: null,
+    api_key_secret: "provider_secret_value",
+    client_secret: "provider_client_secret",
+    endpoint: null,
+    monthly_quota: 250,
+    status: "active",
+    is_free_tier: true,
+    free_credit_reset_day: 1,
+    used_this_month: 2,
+  },
+]
+
+test("API pool: sub-admins can read masked providers but cannot write credentials", async () => {
+  const read = createStubs({ admin: SUB_ADMIN, rows: API_POOL_ROWS })
+  const readHandler = loadHandler("server/db/apis.ts", {
+    "../_lib/db.ts": read.db,
+    "../_lib/auth.ts": read.auth,
+  })
+  const get = createMockReqRes({ method: "GET" })
+  await readHandler(get.req, get.res)
+  assert.equal(get.res._getStatus(), 200)
+  assert.ok(!JSON.stringify(get.res._getData()).includes("provider_secret_value"))
+  assert.ok(!JSON.stringify(get.res._getData()).includes("provider_client_secret"))
+
+  const write = createStubs({ admin: SUB_ADMIN, rows: API_POOL_ROWS })
+  const writeHandler = loadHandler("server/db/apis.ts", {
+    "../_lib/db.ts": write.db,
+    "../_lib/auth.ts": write.auth,
+  })
+  const post = createMockReqRes({
+    method: "PUT",
+    body: { apis: [{ id: "ilovepdf-cloud", provider: "ilovepdf", apiKey: "stolen_provider_key" }] },
+  })
+  await writeHandler(post.req, post.res)
+  assert.equal(post.res._getStatus(), 403)
+  assert.equal(write.calls.length, 0)
+})
+
 // ---------------------------------------------------------------------------
 // /api/paystack/verify-keys
 // ---------------------------------------------------------------------------
@@ -342,6 +422,24 @@ test("API Paystack: POST /api/paystack/verify-keys requires an administrator ses
 
   assert.equal(res._getStatus(), 401)
   assert.equal(res._getData().ok, false)
+})
+
+test("API Paystack: sub-admins cannot verify and persist payment keys", async () => {
+  const s = createStubs({ admin: SUB_ADMIN })
+  const handler = loadHandler("api/paystack/verify-keys.ts", {
+    "../../server/_lib/db.ts": s.db,
+    "../../server/_lib/auth.ts": s.auth,
+    "../../server/_lib/providers.ts": s.providers,
+  })
+  const { req, res } = createMockReqRes({
+    method: "POST",
+    body: { secretKey: "sk_test_whatever", publicKey: "pk_test_whatever" },
+  })
+
+  await handler(req, res)
+
+  assert.equal(res._getStatus(), 403)
+  assert.equal(s.calls.length, 0, "a rejected key verification must not persist anything")
 })
 
 test("API Paystack: POST /api/paystack/verify-keys rejects missing key", async () => {
@@ -799,11 +897,14 @@ const MEMBER = {
   subscription_tier: "standard",
   pro_status: "none",
   unlocked_tools: [],
+  email_verified: true,
 }
 
-function cloudStubs({ user = null, outOfQuota = false, hooks = {}, anonymousCalls = 0 } = {}) {
+function cloudStubs({ user = null, outOfQuota = false, hooks = {}, reservation = { ok: true, usageId: "usage-1", providerKeyId: "provider-key-1" } } = {}) {
   const s = createStubs({ admin: user })
-  const usageChecks = []
+  const reservations = []
+  const completions = []
+  const credentials = []
 
   const baseReadBody = s.db.readBody
   s.db.readBody = async (req, maxBytes) => {
@@ -813,19 +914,35 @@ function cloudStubs({ user = null, outOfQuota = false, hooks = {}, anonymousCall
 
   return {
     s,
-    usageChecks,
+    reservations,
+    completions,
+    credentials,
     stubs: {
       "../server/_lib/db.ts": s.db,
       "../server/_lib/auth.ts": s.auth,
       "../server/_lib/providers.ts": {
         ...s.providers,
-        countApiUsage: async (_provider, options) => {
-          usageChecks.push(options)
-          // Signed-in callers are identified by a user id; anonymous ones by a key.
-          return options.userId ? anonymousCalls : 0
+        reserveApiCall: async (...args) => {
+          reservations.push(args)
+          hooks.onReserve && hooks.onReserve(...args)
+          return reservation
         },
-        getAdobeCredentials: async () => ({ clientId: "client_id", clientSecret: "client_secret" }),
-        getILovePdfCredentials: async () => ({ publicKey: "public_key", secretKey: "secret_key" }),
+        completeApiCall: async (...args) => {
+          completions.push(args)
+          hooks.onComplete && hooks.onComplete(...args)
+        },
+        getAdobeCredentials: async (...args) => {
+          credentials.push(["adobe", ...args])
+          return { clientId: "client_id", clientSecret: "client_secret" }
+        },
+        getILovePdfCredentials: async (...args) => {
+          credentials.push(["ilovepdf", ...args])
+          return { publicKey: "public_key", secretKey: "secret_key" }
+        },
+        getProviderSecretByKeyId: async (...args) => {
+          credentials.push(["provider", ...args])
+          return "provider_secret"
+        },
         isProviderOutOfQuota: async () => outOfQuota,
       },
     },
@@ -885,6 +1002,77 @@ test("API Cloud: /api/adobe-pdf/compress refuses a member once the monthly quota
   assert.deepEqual(net.seen, [])
 })
 
+for (const [route, file, body, provider, tool] of [
+  ["/api/adobe-pdf/compress", "api/adobe-pdf.ts", { pdfBase64: "AAAA" }, "adobe", "compress"],
+  ["/api/ocr-space/parse", "api/ocr-space.ts", { base64Image: "AAAA" }, "ocrspace", "ocr"],
+]) {
+  test(`API Cloud: ${route} refuses an exhausted reservation before contacting the provider`, async () => {
+    const { stubs, reservations, completions } = cloudStubs({
+      user: MEMBER,
+      reservation: { ok: false, reason: "quota_exhausted" },
+    })
+    const net = stubOutboundFetch()
+    const handler = loadHandler(file, stubs)
+    const { req, res } = createMockReqRes({ method: "POST", body })
+
+    try {
+      await handler(req, res)
+    } finally {
+      net.restore()
+    }
+
+    assert.equal(res.statusCode, 429)
+    assert.equal(res._getData().code, "quota_exhausted")
+    assert.deepEqual(reservations.map((call) => call.slice(0, 3)), [[provider, tool, MEMBER.id]])
+    assert.deepEqual(completions, [])
+    assert.deepEqual(net.seen, [])
+  })
+}
+
+test("API Cloud: OCR reserves first, uses that provider key, and completes the same usage row", async () => {
+  const { stubs, reservations, completions, credentials } = cloudStubs({ user: MEMBER })
+  const original = globalThis.fetch
+  globalThis.fetch = async () => ({
+    json: async () => ({ ParsedResults: [{ ParsedText: "verified text" }], OCRExitCode: 1 }),
+  })
+  const handler = loadHandler("api/ocr-space.ts", stubs, { FormData })
+  const { req, res } = createMockReqRes({ method: "POST", body: { base64Image: "AAAA" } })
+
+  try {
+    await handler(req, res)
+  } finally {
+    globalThis.fetch = original
+  }
+
+  assert.equal(res.statusCode, 200, JSON.stringify(res._getData()))
+  assert.equal(res._getData().text, "verified text")
+  assert.deepEqual(reservations.map((call) => call.slice(0, 3)), [["ocrspace", "ocr", MEMBER.id]])
+  assert.equal(JSON.stringify(credentials), JSON.stringify([["provider", "ocrspace", "apiKey", "provider-key-1", ["OCRSPACE_API_KEY"]]]))
+  assert.deepEqual(completions, [["usage-1", "success"]])
+})
+
+test("API Cloud: signed-in iLovePDF jobs reserve the same usage row they complete", async () => {
+  const { stubs, reservations, completions, credentials } = cloudStubs({ user: MEMBER })
+  const net = stubILovePdfFlow()
+  const handler = loadHandler("api/ilovepdf.ts", stubs, { FormData, Blob })
+  const { req, res } = createMockReqRes({
+    method: "POST",
+    query: { action: "compress" },
+    body: { pdfBase64: net.pdf.toString("base64") },
+  })
+
+  try {
+    await handler(req, res)
+  } finally {
+    net.restore()
+  }
+
+  assert.equal(res.statusCode, 200, JSON.stringify(res._getData()))
+  assert.deepEqual(reservations.map((call) => call.slice(0, 3)), [["ilovepdf", "compress", MEMBER.id]])
+  assert.deepEqual(credentials, [["ilovepdf", "provider-key-1"]])
+  assert.deepEqual(completions, [["usage-1", "success"]])
+})
+
 function stubILovePdfFlow() {
   const original = globalThis.fetch
   const seen = []
@@ -906,10 +1094,68 @@ function stubILovePdfFlow() {
   return { seen, pdf, restore: () => (globalThis.fetch = original) }
 }
 
-test("API Cloud: /api/ilovepdf/officepdf converts for a signed-out visitor and logs the anonymous use", async () => {
-  const { stubs } = cloudStubs({ user: null })
-  const ledger = []
-  stubs["../server/_lib/providers.ts"].recordApiCall = async (...args) => ledger.push(args)
+async function zipFixture(entries) {
+  const archive = new JSZip()
+  for (const [name, contents] of Object.entries(entries)) archive.file(name, contents)
+  return archive.generateAsync({ type: "nodebuffer", compression: "DEFLATE" })
+}
+
+const officeFixtureCache = new Map()
+async function officeFixture(kind) {
+  if (officeFixtureCache.has(kind)) return officeFixtureCache.get(kind)
+  const isPresentation = kind === "pptx"
+  const fixture = await zipFixture({
+    "[Content_Types].xml": '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>',
+    "_rels/.rels": '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>',
+    [isPresentation ? "ppt/presentation.xml" : "word/document.xml"]: isPresentation
+      ? '<?xml version="1.0"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"></p:presentation>'
+      : '<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>',
+  })
+  officeFixtureCache.set(kind, fixture)
+  return fixture
+}
+
+function oleOfficeFixture(streamName) {
+  const sectorSize = 512
+  const bytes = Buffer.alloc(sectorSize * 11)
+  Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]).copy(bytes)
+  bytes.writeUInt16LE(0x003e, 24)
+  bytes.writeUInt16LE(3, 26)
+  bytes.writeUInt16LE(0xfffe, 28)
+  bytes.writeUInt16LE(9, 30)
+  bytes.writeUInt16LE(6, 32)
+  bytes.writeUInt32LE(1, 44)
+  bytes.writeUInt32LE(1, 48)
+  bytes.writeUInt32LE(4096, 56)
+  bytes.writeUInt32LE(0xfffffffe, 60)
+  bytes.writeUInt32LE(0xfffffffe, 68)
+  for (let index = 0; index < 109; index++) bytes.writeUInt32LE(index === 0 ? 0 : 0xffffffff, 76 + index * 4)
+
+  const fat = bytes.subarray(sectorSize, sectorSize * 2)
+  fat.writeUInt32LE(0xfffffffd, 0)
+  fat.writeUInt32LE(0xfffffffe, 4)
+  for (let sector = 2; sector < 9; sector++) {
+    fat.writeUInt32LE(sector + 1, sector * 4)
+  }
+  fat.writeUInt32LE(0xfffffffe, 9 * 4)
+
+  const directory = bytes.subarray(sectorSize * 2, sectorSize * 3)
+  const writeEntry = (index, name, type, start, size) => {
+    const entry = directory.subarray(index * 128, (index + 1) * 128)
+    entry.write(name, 0, "utf16le")
+    entry.writeUInt16LE((name.length + 1) * 2, 64)
+    entry[66] = type
+    entry.writeUInt32LE(start, 116)
+    entry.writeBigUInt64LE(BigInt(size), 120)
+  }
+  writeEntry(0, "Root Entry", 5, 0xfffffffe, 0)
+  writeEntry(1, streamName, 2, 2, 4096)
+  bytes.write("Office stream", sectorSize * 3, "utf8")
+  return bytes
+}
+
+test("API Cloud: /api/ilovepdf/officepdf converts for a signed-in member and reserves the member's use", async () => {
+  const { stubs, reservations, completions } = cloudStubs({ user: MEMBER })
 
   // The loader snapshots globalThis.fetch when it compiles the handler, so the
   // provider flow has to be installed first.
@@ -918,9 +1164,9 @@ test("API Cloud: /api/ilovepdf/officepdf converts for a signed-out visitor and l
   const { req, res } = createMockReqRes({
     method: "POST",
     query: { action: "officepdf" },
-    headers: { "x-forwarded-for": "203.0.113.42" },
+    headers: { "x-vercel-forwarded-for": "203.0.113.42" },
     body: {
-      fileBase64: Buffer.from("PK\u0003\u0004 an office document").toString("base64"),
+      fileBase64: (await officeFixture("docx")).toString("base64"),
       fileName: "Letterhead.docx",
     },
   })
@@ -936,16 +1182,17 @@ test("API Cloud: /api/ilovepdf/officepdf converts for a signed-out visitor and l
   assert.equal(res._getData().base64, net.pdf.toString("base64"))
   assert.ok(net.seen.some((url) => url.includes("/v1/start/officepdf")))
 
-  // The ledger row is attributed to a keyed visitor hash, never the raw address.
-  assert.equal(ledger.length, 1)
-  const [provider, tool, ledgerUserId, status] = ledger[0]
-  assert.deepEqual([provider, tool, status], ["ilovepdf", "officepdf", "success"])
-  assert.match(ledgerUserId, /^anon:[a-f0-9]{32}$/)
-  assert.ok(!ledgerUserId.includes("203.0.113.42"), "the address itself is never stored")
+  // Spend is attributed to the account, which a VPN cannot reset between requests.
+  assert.equal(reservations.length, 1)
+  const [provider, tool, ledgerUserId, options] = reservations[0]
+  assert.deepEqual([provider, tool], ["ilovepdf", "officepdf"])
+  assert.equal(ledgerUserId, MEMBER.id)
+  assert.deepEqual(Object.keys(options), [], "signed-in spend carries no anonymous daily cap")
+  assert.deepEqual(completions, [["usage-1", "success"]])
 })
 
-test("API Cloud: a signed-out visitor at the daily cap is refused before the upload is read", async () => {
-  const { stubs, usageChecks } = cloudStubs({ user: null, anonymousCalls: 3 })
+test("API Cloud: a signed-out Office request is refused before the document is read", async () => {
+  const { stubs, reservations } = cloudStubs({ user: null })
   let readCalled = false
   const base = stubs["../server/_lib/db.ts"].readBody
   stubs["../server/_lib/db.ts"].readBody = async (req, maxBytes) => {
@@ -958,9 +1205,9 @@ test("API Cloud: a signed-out visitor at the daily cap is refused before the upl
   const { req, res } = createMockReqRes({
     method: "POST",
     query: { action: "officepdf" },
-    headers: { "x-forwarded-for": "203.0.113.42" },
+    headers: { "x-vercel-forwarded-for": "203.0.113.42" },
     body: {
-      fileBase64: Buffer.from("PK\u0003\u0004 an office document").toString("base64"),
+      fileBase64: (await officeFixture("docx")).toString("base64"),
       fileName: "Letterhead.docx",
     },
   })
@@ -971,30 +1218,24 @@ test("API Cloud: a signed-out visitor at the daily cap is refused before the upl
     net.restore()
   }
 
-  assert.equal(res.statusCode, 429)
-  assert.equal(res._getData().code, "daily_visitor_limit")
-  assert.equal(readCalled, false, "a capped visitor never costs a 34 MB body read")
-  assert.deepEqual(net.seen, [], "the provider is never contacted once the day is spent")
-
-  // The count is per visitor and per UTC day, not the shared monthly quota.
-  assert.equal(usageChecks.length, 1)
-  assert.match(usageChecks[0].userId, /^anon:[a-f0-9]{32}$/)
-  assert.equal(usageChecks[0].since.toISOString().slice(11), "00:00:00.000Z")
+  assert.equal(res.statusCode, 401)
+  assert.equal(res._getData().code, "sign_in_required")
+  assert.equal(readCalled, false, "no document is accepted before the account check")
+  assert.deepEqual(reservations, [])
+  assert.deepEqual(net.seen, [], "the provider is never contacted for a signed-out caller")
 })
 
 test("API Cloud: a signed-in member is not counted against the anonymous daily cap", async () => {
-  const { stubs, usageChecks } = cloudStubs({ user: MEMBER })
-  const ledger = []
-  stubs["../server/_lib/providers.ts"].recordApiCall = async (...args) => ledger.push(args)
+  const { stubs, reservations, completions } = cloudStubs({ user: MEMBER })
 
   const net = stubILovePdfFlow()
   const handler = loadHandler("api/ilovepdf.ts", stubs, { FormData, Blob })
   const { req, res } = createMockReqRes({
     method: "POST",
     query: { action: "officepdf" },
-    headers: { "x-forwarded-for": "203.0.113.42" },
+    headers: { "x-vercel-forwarded-for": "203.0.113.42" },
     body: {
-      fileBase64: Buffer.from("PK\u0003\u0004 an office document").toString("base64"),
+      fileBase64: (await officeFixture("docx")).toString("base64"),
       fileName: "Letterhead.docx",
     },
   })
@@ -1006,20 +1247,23 @@ test("API Cloud: a signed-in member is not counted against the anonymous daily c
   }
 
   assert.equal(res.statusCode, 200, JSON.stringify(res._getData()))
-  assert.deepEqual(usageChecks, [], "the visitor cap is only asked about signed-out jobs")
-  assert.deepEqual(ledger, [["ilovepdf", "officepdf", MEMBER.id, "success"]])
+  assert.equal(reservations.length, 1)
+  assert.equal(reservations[0][2], MEMBER.id)
+  assert.equal(reservations[0][3].since, undefined)
+  assert.equal(reservations[0][3].dailyLimit, undefined)
+  assert.deepEqual(completions, [["usage-1", "success"]])
 })
 
-test("API Cloud: /api/ilovepdf/officepdf still stops at the quota for a signed-out visitor", async () => {
-  const { stubs } = cloudStubs({ user: null, outOfQuota: true })
+test("API Cloud: /api/ilovepdf/officepdf still stops at the quota for a signed-in member", async () => {
+  const { stubs } = cloudStubs({ user: MEMBER, reservation: { ok: false, reason: "quota_exhausted" } })
   const net = stubOutboundFetch()
   const handler = loadHandler("api/ilovepdf.ts", stubs)
   const { req, res } = createMockReqRes({
     method: "POST",
     query: { action: "officepdf" },
-    headers: { "x-forwarded-for": "203.0.113.42" },
+    headers: { "x-vercel-forwarded-for": "203.0.113.42" },
     body: {
-      fileBase64: Buffer.from("PK\u0003\u0004 an office document").toString("base64"),
+      fileBase64: (await officeFixture("docx")).toString("base64"),
       fileName: "Letterhead.docx",
     },
   })
@@ -1033,6 +1277,216 @@ test("API Cloud: /api/ilovepdf/officepdf still stops at the quota for a signed-o
   assert.equal(res.statusCode, 429)
   assert.equal(res._getData().code, "quota_exhausted")
   assert.deepEqual(net.seen, [], "the provider is never contacted once the month is spent")
+})
+
+test("API Cloud: an Office upload with non-Office bytes is rejected before reserving quota", async () => {
+  const { stubs, reservations, completions } = cloudStubs({ user: MEMBER })
+  const net = stubOutboundFetch()
+  const handler = loadHandler("api/ilovepdf.ts", stubs, { FormData, Blob })
+  const { req, res } = createMockReqRes({
+    method: "POST",
+    query: { action: "officepdf" },
+    headers: { "x-vercel-forwarded-for": "203.0.113.42" },
+    body: {
+      fileBase64: Buffer.from("%PDF-1.4\nnot an Office document").toString("base64"),
+      fileName: "Letterhead.docx",
+    },
+  })
+
+  try {
+    await handler(req, res)
+  } finally {
+    net.restore()
+  }
+
+  assert.equal(res.statusCode, 400)
+  assert.equal(res._getData().code, "invalid_office_file")
+  assert.deepEqual(net.seen, [])
+  assert.deepEqual(reservations, [], "invalid files never consume shared provider quota")
+  assert.deepEqual(completions, [])
+})
+
+test("API Cloud: Office spend stays with the account when forwarded headers change", async () => {
+  const { stubs, reservations } = cloudStubs({ user: MEMBER })
+  const net = stubILovePdfFlow()
+  const handler = loadHandler("api/ilovepdf.ts", stubs, { FormData, Blob })
+  const fileBase64 = (await officeFixture("docx")).toString("base64")
+  const identities = []
+
+  try {
+    for (const headers of [
+      { "x-vercel-forwarded-for": "203.0.113.42" },
+      { "x-vercel-forwarded-for": "198.51.100.9" },
+      {},
+    ]) {
+      const { req, res } = createMockReqRes({
+        method: "POST",
+        query: { action: "officepdf" },
+        headers,
+        body: { fileBase64, fileName: "Letterhead.docx" },
+      })
+      await handler(req, res)
+      assert.equal(res.statusCode, 200, JSON.stringify(res._getData()))
+      identities.push(reservations.at(-1)[2])
+    }
+  } finally {
+    net.restore()
+  }
+
+  assert.deepEqual(identities, [MEMBER.id, MEMBER.id, MEMBER.id])
+})
+
+test("API Cloud: structurally malformed Office files never reserve quota", async () => {
+  const { stubs, reservations, completions } = cloudStubs({ user: MEMBER })
+  const net = stubOutboundFetch()
+  const handler = loadHandler("api/ilovepdf.ts", stubs, { FormData, Blob })
+
+  try {
+    for (const [fileName, bytes] of [
+      ["Letterhead.docx", Buffer.from("PK\u0003\u0004")],
+      ["Letterhead.docx", await zipFixture({ "[Content_Types].xml": "<Types/>" })],
+      ["Legacy.doc", oleOfficeFixture("WordDocument").subarray(0, 8)],
+    ]) {
+      const { req, res } = createMockReqRes({
+        method: "POST",
+        query: { action: "officepdf" },
+        headers: { "x-vercel-forwarded-for": "203.0.113.42" },
+        body: { fileBase64: bytes.toString("base64"), fileName },
+      })
+      await handler(req, res)
+      assert.equal(res.statusCode, 400)
+      assert.equal(res._getData().code, "invalid_office_file")
+    }
+  } finally {
+    net.restore()
+  }
+
+  assert.deepEqual(reservations, [])
+  assert.deepEqual(completions, [])
+  assert.deepEqual(net.seen, [])
+})
+
+test("API Cloud: valid OOXML and legacy compound Office files pass validation", async () => {
+  for (const [fileName, bytes] of [
+    ["Letterhead.docx", await officeFixture("docx")],
+    ["Slides.pptx", await officeFixture("pptx")],
+    ["Legacy.doc", oleOfficeFixture("WordDocument")],
+    ["Legacy.ppt", oleOfficeFixture("PowerPoint Document")],
+  ]) {
+    const { stubs } = cloudStubs({ user: MEMBER })
+    const net = stubILovePdfFlow()
+    const handler = loadHandler("api/ilovepdf.ts", stubs, { FormData, Blob })
+    const { req, res } = createMockReqRes({
+      method: "POST",
+      query: { action: "officepdf" },
+      headers: { "x-vercel-forwarded-for": "203.0.113.42" },
+      body: { fileBase64: bytes.toString("base64"), fileName },
+    })
+
+    try {
+      await handler(req, res)
+    } finally {
+      net.restore()
+    }
+
+    assert.equal(res.statusCode, 200, `${fileName}: ${JSON.stringify(res._getData())}`)
+    assert.equal(res._getData().success, true)
+    assert.ok(net.seen.some((url) => url.includes("/v1/start/officepdf")))
+  }
+})
+
+test("API Cloud: malformed signed-in Office requests cannot drain the shared quota", async () => {
+  const { stubs, reservations, completions } = cloudStubs({ user: MEMBER })
+  const net = stubOutboundFetch()
+  const handler = loadHandler("api/ilovepdf.ts", stubs, { FormData, Blob })
+
+  try {
+    for (const body of [
+      {},
+      { fileBase64: "not base64", fileName: "Letterhead.docx" },
+      { fileBase64: Buffer.from("%PDF-1.4\nnot Office").toString("base64"), fileName: "Letterhead.docx" },
+      { fileBase64: Buffer.from("PK\u0003\u0004").toString("base64"), fileName: "Letterhead.docx" },
+      { fileBase64: (await zipFixture({ "[Content_Types].xml": "<Types/>" })).toString("base64"), fileName: "Letterhead.docx" },
+      { fileBase64: (await zipFixture({
+        "[Content_Types].xml": "<Types/>",
+        "_rels/.rels": "<Relationships/>",
+        "word/document.xml": "<not-a-document/>",
+      })).toString("base64"), fileName: "Letterhead.docx" },
+      { fileBase64: oleOfficeFixture("WordDocument").subarray(0, 8).toString("base64"), fileName: "Legacy.doc" },
+    ]) {
+      const { req, res } = createMockReqRes({ method: "POST", query: { action: "officepdf" }, body })
+      await handler(req, res)
+      assert.equal(res._getStatus(), 400)
+    }
+  } finally {
+    net.restore()
+  }
+
+  assert.deepEqual(reservations, [])
+  assert.deepEqual(completions, [])
+  assert.deepEqual(net.seen, [])
+})
+
+test("API Cloud: an unavailable quota ledger pauses Office conversion after validation", async () => {
+  let readCalled = false
+  const { stubs } = cloudStubs({ user: MEMBER, reservation: { ok: false, reason: "unavailable" } })
+  const base = stubs["../server/_lib/db.ts"].readBody
+  stubs["../server/_lib/db.ts"].readBody = async (req, maxBytes) => {
+    readCalled = true
+    return base(req, maxBytes)
+  }
+  const net = stubOutboundFetch()
+  const handler = loadHandler("api/ilovepdf.ts", stubs)
+  const { req, res } = createMockReqRes({
+    method: "POST",
+    query: { action: "officepdf" },
+    body: {
+      fileBase64: (await officeFixture("docx")).toString("base64"),
+      fileName: "Letterhead.docx",
+    },
+  })
+
+  try {
+    await handler(req, res)
+  } finally {
+    net.restore()
+  }
+
+  assert.equal(res.statusCode, 503)
+  assert.equal(res._getData().code, "provider_unavailable")
+  assert.equal(readCalled, true)
+  assert.deepEqual(net.seen, [])
+})
+
+test("API Cloud: a failed Office process completes its reserved attempt as an error", async () => {
+  const { stubs, completions } = cloudStubs({ user: MEMBER })
+  const original = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    const href = String(url)
+    if (href === "https://api.ilovepdf.com/v1/auth") return { json: async () => ({ token: "jwt" }) }
+    if (href.includes("/v1/start/")) return { json: async () => ({ server: "worker.ilovepdf.com", task: "task-1" }) }
+    if (href.includes("/v1/upload")) return { json: async () => ({ server_filename: "upload.docx" }) }
+    if (href.includes("/v1/process")) return { json: async () => ({ status: "TaskError" }) }
+    throw new Error(`unexpected outbound call: ${href}`)
+  }
+  const handler = loadHandler("api/ilovepdf.ts", stubs, { FormData, Blob })
+  const { req, res } = createMockReqRes({
+    method: "POST",
+    query: { action: "officepdf" },
+    body: {
+      fileBase64: (await officeFixture("docx")).toString("base64"),
+      fileName: "Letterhead.docx",
+    },
+  })
+
+  try {
+    await handler(req, res)
+  } finally {
+    globalThis.fetch = original
+  }
+
+  assert.equal(res.statusCode, 502)
+  assert.deepEqual(completions, [["usage-1", "error"]])
 })
 
 test("API Cloud: the session gate runs before the document is read from the wire", async () => {
@@ -1129,18 +1583,25 @@ function imageTableStubs({ user = MEMBER, userCalls = 0, totalCalls = 0, apiKey 
   const usage = []
   const recorded = []
   const extracted = []
+  const credentials = []
+  let nextUsageId = 1
   const db = {
     cors: () => {},
     json: (res, status, data) => res.status(status).json(data),
     readBody: async (req) => req.body ?? {},
   }
   const providers = {
-    countApiUsage: async (_provider, options) => {
-      usage.push(options)
-      return options.userId ? userCalls : totalCalls
+    reserveApiCall: async (_provider, tool, userId, options) => {
+      usage.push({ tool, userId, options })
+      if (userCalls >= 9) return { ok: false, reason: "daily_limit", scope: "user" }
+      if (totalCalls >= 40) return { ok: false, reason: "daily_limit", scope: "service" }
+      return { ok: true, usageId: `usage-image-table-${nextUsageId++}`, providerKeyId: "google-primary" }
     },
-    getProviderSecret: async () => apiKey,
-    recordApiCall: async (...args) => recorded.push(args),
+    getProviderSecretByKeyId: async (...args) => {
+      credentials.push(args)
+      return apiKey
+    },
+    completeApiCall: async (...args) => recorded.push(args),
   }
   class StubGeminiError extends Error {
     constructor(message, status, code) {
@@ -1152,7 +1613,8 @@ function imageTableStubs({ user = MEMBER, userCalls = 0, totalCalls = 0, apiKey 
   const gemini = {
     GeminiImageError: StubGeminiError,
     extractImageTableWithGemini: async (input, options) => {
-      extracted.push(input)
+      const apiKey = options.beforeCall ? await options.beforeCall("test-model", 1) : input.apiKey
+      extracted.push({ ...input, apiKey })
       await options.onCall("success")
       if (error) throw error
       return { table: IMAGE_TABLE_RESULT, model: "test-model", attempts: 1 }
@@ -1172,6 +1634,7 @@ function imageTableStubs({ user = MEMBER, userCalls = 0, totalCalls = 0, apiKey 
     usage,
     recorded,
     extracted,
+    credentials,
     stubs: {
       "../server/_lib/db.ts": db,
       "../server/_lib/gateway.ts": gateway,
@@ -1254,11 +1717,63 @@ test("Image to Excel cloud API returns only the table and records actual usage",
   assert.equal(data.imageBase64, undefined)
   assert.equal(harness.extracted.length, 1)
   assert.equal(harness.extracted[0].apiKey, "server-test-key")
-  assert.deepEqual(harness.recorded, [["google", "image-to-excel", MEMBER.id, "success"]])
-  assert.equal(harness.usage.length, 2)
+  assert.deepEqual(harness.recorded, [["usage-image-table-1", "success"]])
+  assert.equal(harness.usage.length, 1)
   assert.equal(harness.usage[0].tool, "image-to-excel")
   assert.equal(harness.usage[0].userId, MEMBER.id)
-  assert.equal(harness.usage[0].since.getUTCHours(), 0)
+  assert.equal(harness.usage[0].options.since.getUTCHours(), 0)
+  assert.equal(JSON.stringify(harness.credentials[0]), JSON.stringify(["google", "apiKey", "google-primary", ["GEMINI_API_KEY"]]))
+})
+
+test("Image to Excel cloud API reserves and completes a distinct ledger row for every Gemini retry", async () => {
+  const harness = imageTableStubs()
+  const gemini = harness.stubs["../server/_lib/geminiImageTable.ts"]
+  gemini.extractImageTableWithGemini = async (input, options) => {
+    input.apiKey = await options.beforeCall("gemini-3.6-flash", 1)
+    await options.onCall("error")
+    input.apiKey = await options.beforeCall("gemini-3.6-flash", 2)
+    await options.onCall("success")
+    return { table: IMAGE_TABLE_RESULT, model: "gemini-3.6-flash", attempts: 2 }
+  }
+
+  const res = await postImageTable(IMAGE_TABLE_BODY, harness.stubs)
+
+  assert.equal(res._getStatus(), 200, JSON.stringify(res._getData()))
+  assert.equal(harness.usage.length, 2)
+  assert.deepEqual(harness.recorded, [
+    ["usage-image-table-1", "error"],
+    ["usage-image-table-2", "success"],
+  ])
+  assert.deepEqual(harness.credentials.map((call) => call[2]), ["google-primary", "google-primary"])
+})
+
+test("Image to Excel cloud API stops before a provider retry when its quota reservation is denied", async () => {
+  const harness = imageTableStubs()
+  const providers = harness.stubs["../server/_lib/providers.ts"]
+  const gemini = harness.stubs["../server/_lib/geminiImageTable.ts"]
+  const reserve = providers.reserveApiCall
+  let reservationAttempts = 0
+  providers.reserveApiCall = async (...args) => {
+    reservationAttempts++
+    if (reservationAttempts === 2) return { ok: false, reason: "daily_limit", scope: "user" }
+    return reserve(...args)
+  }
+  gemini.extractImageTableWithGemini = async (input, options) => {
+    input.apiKey = await options.beforeCall("gemini-3.6-flash", 1)
+    await options.onCall("error")
+    input.apiKey = await options.beforeCall("gemini-3.6-flash", 2)
+    await options.onCall("success")
+    return { table: IMAGE_TABLE_RESULT, model: "gemini-3.6-flash", attempts: 2 }
+  }
+
+  const res = await postImageTable(IMAGE_TABLE_BODY, harness.stubs)
+
+  assert.equal(res._getStatus(), 429)
+  assert.equal(res._getData().code, "daily_user_limit")
+  assert.equal(harness.usage.length, 1)
+  assert.equal(reservationAttempts, 2)
+  assert.deepEqual(harness.recorded, [["usage-image-table-1", "error"]])
+  assert.equal(harness.credentials.length, 1)
 })
 
 test("Image to Excel cloud API maps quota and busy errors to local-first recovery messages", async () => {
@@ -1287,7 +1802,7 @@ test("Image to Excel cloud API maps quota and busy errors to local-first recover
 })
 
 // ---------------------------------------------------------------------------
-// Password hashing: scrypt for new credentials, sha256 honoured until next sign-in
+// Password hashing: scrypt only; legacy SHA-256 credentials require a reset
 // ---------------------------------------------------------------------------
 
 const PASSWORD = "long-enough-serial-killer"
@@ -1313,29 +1828,30 @@ test("Auth: a freshly hashed password is scrypt and never carries the plaintext"
   assert.notEqual(other, hash)
 })
 
-test("Auth: scrypt and migrated sha256 credentials both sign in", async () => {
+test("Auth: scrypt credentials verify and legacy sha256 credentials are rejected", async () => {
   const auth = loadAuth()
   const salt = auth.generateSalt()
   const scryptHash = await auth.hashPasswordScrypt(PASSWORD, salt)
-  const legacyHash = auth.hashPassword(PASSWORD, salt)
+  const legacyCredential = legacyHash(PASSWORD)
 
   assert.equal(await auth.verifyPassword({ password_salt: salt, password_hash: scryptHash }, PASSWORD), true)
-  assert.equal(await auth.verifyPassword({ password_salt: salt, password_hash: legacyHash }, PASSWORD), true)
+  assert.equal(await auth.verifyPassword({ password_salt: "salt_legacy", password_hash: legacyCredential }, PASSWORD), false)
 
   assert.equal(await auth.verifyPassword({ password_salt: salt, password_hash: scryptHash }, `${PASSWORD}x`), false)
-  assert.equal(await auth.verifyPassword({ password_salt: salt, password_hash: legacyHash }, `${PASSWORD}x`), false)
   assert.equal(await auth.verifyPassword({ password_salt: null, password_hash: null }, PASSWORD), false)
 
   // The cost parameters and salt travel inside the hash, so a row whose column was
   // cleared still verifies.
   assert.equal(await auth.verifyPassword({ password_salt: null, password_hash: scryptHash }, PASSWORD), true)
 
-  assert.equal(auth.needsPasswordUpgrade({ password_hash: legacyHash }), true)
+  assert.equal(auth.needsPasswordUpgrade({ password_hash: legacyCredential }), true)
   assert.equal(auth.needsPasswordUpgrade({ password_hash: null }), false)
 })
 
-test("Auth: register stores a scrypt hash", async () => {
+test("Auth: register stores a scrypt hash and issues an unverified account", async () => {
+  process.env.EMAIL_VERIFICATION_SECRET = "register-test-verification-secret"
   const calls = []
+  const sent = []
   const db = {
     cors: () => {},
     json: (res, status, data) => {
@@ -1354,6 +1870,10 @@ test("Auth: register stores a scrypt hash", async () => {
   const handler = loadHandler("server/auth/register.ts", {
     "../_lib/db.ts": db,
     "../_lib/auth.ts": loadAuth(),
+    "../_lib/mail.ts": {
+      verificationMailConfigured: () => true,
+      sendVerificationEmail: async (email, code) => { sent.push({ email, code }) },
+    },
   })
   const { req, res } = createMockReqRes({ method: "POST", body: { email: "new.member@example.com", password: PASSWORD } })
 
@@ -1363,6 +1883,39 @@ test("Auth: register stores a scrypt hash", async () => {
   const insert = calls.find((c) => /insert into users/i.test(c.sql))
   assert.ok(insert, "the account must be created")
   assert.match(insert.params[4], /^scrypt\$/)
+  assert.doesNotMatch(insert.sql, /email_verified_at/, "a new account is unverified by definition")
+  assert.equal(res._getData().user.emailVerified, false)
+  assert.equal(res._getData().verificationSent, true)
+  assert.equal(sent.length, 1)
+  assert.match(sent[0].code, /^\d{6}$/)
+})
+
+test("Auth: sign-up fails closed when the verification mailbox is not configured", async () => {
+  const calls = []
+  const db = {
+    cors: () => {},
+    json: (res, status, data) => {
+      res.status(status).json(data)
+      return res
+    },
+    readBody: async (req) => req.body ?? {},
+    query: async (sql, params) => { calls.push({ sql, params }); return [{ id: "usr_new" }] },
+  }
+  db.queryAuthoritative = db.query
+  const handler = loadHandler("server/auth/register.ts", {
+    "../_lib/db.ts": db,
+    "../_lib/auth.ts": loadAuth(),
+    "../_lib/mail.ts": {
+      verificationMailConfigured: () => false,
+      sendVerificationEmail: async () => { throw new Error("must not be called") },
+    },
+  })
+  const { req, res } = createMockReqRes({ method: "POST", body: { email: "new.member@example.com", password: PASSWORD } })
+
+  await handler(req, res)
+
+  assert.equal(res.statusCode, 503)
+  assert.equal(calls.length, 0, "no account row is written when it could never be verified")
 })
 
 /** The pre-scrypt credential format the live accounts still carry. */
@@ -1388,10 +1941,10 @@ function loginStubs({ legacy }) {
   const auth = {
     authenticatePassword: async (email, password) => {
       if (email !== user.email || password !== PASSWORD) return { status: "invalid" }
-      if (legacy) calls.push({ id: user.id, pw: password })
+      if (legacy) return { status: "password_reset_required" }
       return {
         status: "ok",
-        user: { ...user, provider: "email", must_reset_password: legacy },
+        user: { ...user, provider: "email", must_reset_password: false },
         token: "tok",
         expiresAt: new Date("2026-12-31T00:00:00.000Z"),
       }
@@ -1409,7 +1962,7 @@ function loginStubs({ legacy }) {
   return { auth, calls, db, user }
 }
 
-test("Auth: a legacy sign-in is upgraded to scrypt and forced to reset", async () => {
+test("Auth: a legacy sign-in is refused with a password-reset instruction", async () => {
   const s = loginStubs({ legacy: true })
   const handler = loadHandler("server/auth/login.ts", {
     "../_lib/db.ts": s.db,
@@ -1419,10 +1972,10 @@ test("Auth: a legacy sign-in is upgraded to scrypt and forced to reset", async (
 
   await handler(req, res)
 
-  assert.equal(res.statusCode, 200)
-  assert.equal(res._getData().token, "tok")
-  assert.equal(res._getData().mustResetPassword, true)
-  assert.deepEqual(s.calls, [{ id: "usr_old", pw: PASSWORD }])
+  assert.equal(res.statusCode, 403)
+  assert.equal(res._getData().code, "password_reset_required")
+  assert.equal(res._getData().token, undefined)
+  assert.deepEqual(s.calls, [])
 })
 
 test("Auth: a locked account is not issued a session", async () => {
@@ -2039,4 +2592,140 @@ test("Google auth: a missing server client ID fails closed", async () => {
 
   assert.equal(res._getStatus(), 503)
   assert.equal(s.calls.length, 0)
+})
+
+const USAGE_ADMIN = {
+  id: "admin_usage",
+  name: "Operator",
+  role: "admin",
+  must_reset_password: false,
+}
+
+function usageStubs({ admin = USAGE_ADMIN, rows = {}, onQuery } = {}) {
+  const sqls = []
+  const db = {
+    cors: () => {},
+    json: (res, status, data) => {
+      res.status(status).json(data)
+      return res
+    },
+    query: async (sql) => {
+      sqls.push(sql)
+      onQuery && onQuery(sql)
+      if (/used_this_month/.test(sql) && /from api_keys k/.test(sql)) return rows.keys || []
+      if (/group by k\.provider, u\.tool/.test(sql)) return rows.tools || []
+      if (/to_char\(date_trunc\('month', u\.created_at\)/.test(sql)) return rows.history || []
+      if (/extract\(day from now\(\)\)/.test(sql)) return rows.clock || []
+      throw new Error(`unexpected usage query: ${sql.slice(0, 80)}`)
+    },
+  }
+  const auth = { requireAdmin: async () => admin }
+  return { stubs: { "../_lib/db.ts": db, "../_lib/auth.ts": auth }, sqls }
+}
+
+test("API Cloud spend: the usage route refuses a caller who is not an administrator", async () => {
+  const { stubs, sqls } = usageStubs({ admin: null })
+  const handler = loadHandler("server/db/usage.ts", stubs)
+  const { req, res } = createMockReqRes({ method: "GET" })
+
+  await handler(req, res)
+
+  assert.equal(res._getStatus(), 401)
+  assert.equal(res._getData().ok, false)
+  assert.deepEqual(sqls, [], "no spend data is read before the admin gate")
+})
+
+test("API Cloud spend: month-to-date calls, quota burn-down and per-tool split come from the ledger", async () => {
+  const { stubs, sqls } = usageStubs({
+    rows: {
+      keys: [
+        {
+          id: "ilovepdf-cloud",
+          name: "iLovePDF",
+          provider: "ilovepdf",
+          priority: 1,
+          enabled: true,
+          monthly_quota: 250,
+          status: "active",
+          is_free_tier: true,
+          used_this_month: 201,
+          anonymous_this_month: 150,
+        },
+      ],
+      tools: [
+        { provider: "ilovepdf", tool: "officepdf", calls: 120, anonymous: 100, failed: 0 },
+        { provider: "ilovepdf", tool: "compress", calls: 81, anonymous: 50, failed: 1 },
+      ],
+      history: [
+        { provider: "ilovepdf", month: "2026-10", calls: 12 },
+        { provider: "ilovepdf", month: "2026-11", calls: 201 },
+      ],
+      clock: [{ days_elapsed: 28, days_in_month: 30, month_start: "2026-11-01" }],
+    },
+  })
+
+  const handler = loadHandler("server/db/usage.ts", stubs)
+  const { req, res } = createMockReqRes({ method: "GET" })
+  await handler(req, res)
+
+  assert.equal(res._getStatus(), 200)
+  const data = res._getData()
+  assert.equal(data.ok, true)
+  assert.equal(data.monthStart, "2026-11-01")
+  assert.equal(data.months.length, 6)
+  assert.equal(data.months[5], "2026-11")
+  assert.equal(data.totals.calls, 201)
+  assert.equal(data.totals.anonymous, 150)
+  assert.equal(data.totals.remaining, 49)
+  assert.equal(data.totals.nearQuota, 1)
+  assert.equal(data.totals.exhausted, 0)
+
+  const provider = data.providers[0]
+  assert.equal(provider.provider, "ilovepdf")
+  assert.equal(provider.quota, 250)
+  assert.equal(provider.percentUsed, 80)
+  assert.equal(provider.remaining, 49)
+  // 201 calls over 28 elapsed days, scaled to a 30-day month.
+  assert.equal(provider.projectedCalls, 215)
+  assert.deepEqual(
+    Array.from(provider.byTool, (t) => `${t.tool}:${t.calls}:${t.failed}`),
+    ["officepdf:120:0", "compress:81:1"],
+  )
+  assert.equal(provider.history[4].calls, 12)
+  assert.equal(provider.history[5].calls, 201)
+  assert.ok(sqls.length >= 4)
+})
+
+test("API Cloud spend: a provider without a quota is reported as unbounded, not as 100% spent", async () => {
+  const { stubs } = usageStubs({
+    rows: {
+      keys: [
+        {
+          id: "local-engine",
+          name: "Built-in engine",
+          provider: "local",
+          priority: 9,
+          enabled: true,
+          monthly_quota: 0,
+          status: "active",
+          is_free_tier: true,
+          used_this_month: 7,
+          anonymous_this_month: 7,
+        },
+      ],
+      clock: [{ days_elapsed: 10, days_in_month: 30, month_start: "2026-11-01" }],
+    },
+  })
+
+  const handler = loadHandler("server/db/usage.ts", stubs)
+  const { req, res } = createMockReqRes({ method: "GET" })
+  await handler(req, res)
+
+  const data = res._getData()
+  assert.equal(res._getStatus(), 200)
+  assert.equal(data.providers[0].quota, null)
+  assert.equal(data.providers[0].percentUsed, null)
+  assert.equal(data.providers[0].remaining, null)
+  assert.equal(data.providers[0].exhausted, false)
+  assert.equal(data.totals.nearQuota, 0)
 })

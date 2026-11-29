@@ -7,7 +7,7 @@ const ts = require("typescript")
 const JSZip = require("jszip")
 const QRCode = require("qrcode")
 
-function loadServices() {
+function loadServices(overrides = {}) {
   const filePath = path.join(__dirname, "../src/services.ts")
   const servicesSrc = fs.readFileSync(filePath, "utf8")
   const transpiled = ts
@@ -23,7 +23,8 @@ function loadServices() {
   const m = new Module(filePath)
   m.filename = filePath
   m.paths = Module._nodeModulePaths(path.dirname(filePath))
-  const customRequire = (id) => (id.startsWith(".") ? {} : require(id))
+  const customRequire = (id) =>
+    overrides[id] ? overrides[id] : id.startsWith(".") ? {} : require(id)
   const fn = new Function("exports", "require", "module", "__filename", "__dirname", transpiled)
   fn(m.exports, customRequire, m, filePath, path.dirname(filePath))
   return m.exports
@@ -143,6 +144,33 @@ test("generateBatchQRs keeps every file when sanitized labels collide", async ()
   const files = Object.keys(zip.files).filter((name) => name.endsWith(".png"))
   assert.deepEqual(files.sort(), ["table-2-2.png", "table-2.png", "table.png"])
   assert.notEqual(await zip.file("table-2.png").async("base64"), await zip.file("table-2-2.png").async("base64"))
+})
+
+test("generateBatchQRs forwards custom colors, error correction, and size to every code", async () => {
+  const calls = []
+  const { generateBatchQRs } = loadServices({
+    qrcode: {
+      toDataURL: async (value, options) => {
+        calls.push({ value, options })
+        return "data:image/png;base64,iVBORw0KGgo="
+      },
+    },
+  })
+
+  await generateBatchQRs("Table-1,https://example.com/1\nTable-2,https://example.com/2", {
+    dark: "#c0392b",
+    light: "#fff8e1",
+    errorCorrectionLevel: "Q",
+    resolution: 1000,
+  })
+
+  assert.equal(calls.length, 2)
+  for (const call of calls) {
+    assert.equal(call.options.color.dark, "#c0392b")
+    assert.equal(call.options.color.light, "#fff8e1")
+    assert.equal(call.options.errorCorrectionLevel, "Q")
+    assert.equal(call.options.width, 1000)
+  }
 })
 
 test("decodeQRFromImageData decodes a generated QR pixel matrix back to exact payload", async () => {

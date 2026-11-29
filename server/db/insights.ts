@@ -1,12 +1,89 @@
+import { createHmac, timingSafeEqual } from "node:crypto"
 import type { IncomingMessage, ServerResponse } from "node:http"
 import { cors, json, readBody, transact } from "../_lib/db.ts"
 import { requireAdmin } from "../_lib/auth.ts"
-import { parseFeedbackPayload, parseFunnelPayload, type FunnelStage } from "../../shared/insights.ts"
+import {
+  isVisitId,
+  parseFeedbackPayload,
+  parseFunnelPayload,
+  type FunnelStage,
+} from "../../shared/insights.ts"
 
 const predecessor: Partial<Record<FunnelStage, FunnelStage>> = {
   file_added: "tool_opened",
   result_ready: "file_added",
   download_started: "result_ready",
+}
+
+const VISIT_TOKEN_PATTERN = /^v1\.([0-9a-f-]{36})\.(\d{8})\.([A-Za-z0-9_-]+)$/i
+
+type Sql = (text: string, params?: any[]) => Promise<any[]>
+
+function insightsSecret(): string {
+  const secret = process.env.INSIGHTS_SECRET || process.env.SUPABASE_DB_URL
+  if (!secret) throw new Error("INSIGHTS_NOT_CONFIGURED")
+  return secret
+}
+
+function requestIdentity(req: IncomingMessage): string {
+  const forwarded = req.headers["x-vercel-forwarded-for"]
+  const ip = String(forwarded || req.socket?.remoteAddress || "unknown").split(",")[0].trim().slice(0, 128)
+  return createHmac("sha256", insightsSecret())
+    .update(`insights:${ip}`)
+    .digest("hex")
+}
+
+function visitTokenFor(visitId: string, identity: string): string {
+  const day = new Date().toISOString().slice(0, 10).replace(/-/g, "")
+  const signature = createHmac("sha256", insightsSecret())
+    .update(`visit:${visitId}:${identity}:${day}`)
+    .digest("base64url")
+  return `v1.${visitId}.${day}.${signature}`
+}
+
+function verifyVisitToken(token: string, identity: string): string | null {
+  const match = VISIT_TOKEN_PATTERN.exec(token)
+  if (!match) return null
+  const [, visitId, day, signature] = match
+  const currentDay = new Date().toISOString().slice(0, 10).replace(/-/g, "")
+  if (day !== currentDay || !isVisitId(visitId)) return null
+  const expected = visitTokenFor(visitId, identity).split(".")[3]
+  const actualBuffer = Buffer.from(signature)
+  const expectedBuffer = Buffer.from(expected)
+  return actualBuffer.length === expectedBuffer.length && timingSafeEqual(actualBuffer, expectedBuffer)
+    ? visitId
+    : null
+}
+
+async function consumeInsightLimit(
+  sql: Sql,
+  scope: string,
+  identity: string,
+  limit: number,
+): Promise<void> {
+  const bucket = createHmac("sha256", insightsSecret())
+    .update(`rate:${scope}:${identity}`)
+    .digest("hex")
+  const [row] = await sql(
+    `with pruned as (
+       delete from auth_rate_limits where window_started_at < now() - interval '1 day'
+     )
+     insert into auth_rate_limits (bucket, window_started_at, attempts)
+     values ($1, now(), 1)
+     on conflict (bucket) do update set
+       attempts = case when auth_rate_limits.window_started_at <= now() - interval '1 day'
+                       then 1 else auth_rate_limits.attempts + 1 end,
+       window_started_at = case when auth_rate_limits.window_started_at <= now() - interval '1 day'
+                                then now() else auth_rate_limits.window_started_at end
+     returning attempts`,
+    [bucket],
+  )
+  if (Number(row?.attempts || 0) > limit) throw new Error("RATE_LIMIT")
+}
+
+async function cleanExpiredInsights(sql: Sql): Promise<void> {
+  await sql(`delete from funnel_events where created_at < now() - interval '90 days'`)
+  await sql(`delete from product_feedback where created_at < now() - interval '90 days'`)
 }
 
 function noStore(res: ServerResponse) {
@@ -16,7 +93,7 @@ function noStore(res: ServerResponse) {
 function isMissingInsightsSchema(error: unknown): boolean {
   return (
     (error as any)?.code === "42P01" &&
-    /relation "(funnel_events|product_feedback)" does not exist/i.test(String((error as any)?.message || ""))
+    /relation "(funnel_events|product_feedback|auth_rate_limits)" does not exist/i.test(String((error as any)?.message || ""))
   )
 }
 
@@ -207,23 +284,66 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   }
   if (!body) return json(res, 400, { ok: false, error: "Invalid payload" })
 
+  let identity: string
+  try {
+    identity = requestIdentity(req)
+  } catch {
+    return json(res, 503, { ok: false, error: "Product insights are not configured" })
+  }
+
+  if (
+    typeof body === "object" &&
+    !Array.isArray(body) &&
+    "action" in body &&
+    Object.keys(body).length === 2 &&
+    "visitId" in body
+  ) {
+    if (body.action !== "visit" || !isVisitId((body as any).visitId)) {
+      return json(res, 400, { ok: false, error: "Invalid visitor request" })
+    }
+    try {
+      const visitToken = await transact(async (sql) => {
+        await consumeInsightLimit(sql, "visit", identity, 100)
+        await consumeInsightLimit(sql, "visit-global", "global", 100_000)
+        return visitTokenFor(String((body as any).visitId), identity)
+      })
+      return json(res, 200, { ok: true, visitToken })
+    } catch (error: any) {
+      if (error?.message === "RATE_LIMIT") return json(res, 429, { ok: false, error: "Visitor limit reached" })
+      if (isMissingInsightsSchema(error)) return json(res, 200, { ok: true, skipped: true })
+      return json(res, 500, { ok: false, error: "Visitor service unavailable" })
+    }
+  }
+
+  const tokenHeader = req.headers["x-visit-token"]
+  const visitId = verifyVisitToken(typeof tokenHeader === "string" ? tokenHeader : "", identity)
+  if (!visitId) {
+    return json(res, 401, { ok: false, code: "invalid_visit_token", error: "A valid visitor token is required" })
+  }
+
   if (typeof body === "object" && !Array.isArray(body) && "stage" in body) {
     const payload = parseFunnelPayload(body)
     if (!payload) return json(res, 400, { ok: false, error: "Invalid funnel event" })
+    if (payload.visitId.toLowerCase() !== visitId.toLowerCase()) {
+      return json(res, 401, { ok: false, code: "invalid_visit_token", error: "Visitor token does not match the event" })
+    }
 
     try {
       await transact(async (sql) => {
-        await sql(`select pg_advisory_xact_lock(hashtextextended($1, 0))`, [payload.visitId])
+        await consumeInsightLimit(sql, "funnel", identity, 1_000)
+        await consumeInsightLimit(sql, "funnel-global", "global", 100_000)
+        await cleanExpiredInsights(sql)
+        await sql(`select pg_advisory_xact_lock(hashtextextended($1, 0))`, [visitId])
         const duplicate = await sql(
           `select 1 from funnel_events where visit_id = $1 and sequence = $2 limit 1`,
-          [payload.visitId, payload.sequence],
+          [visitId, payload.sequence],
         )
         if (duplicate.length) return
 
         const [usage] = (await sql(
           `select count(*)::text as count from funnel_events
             where visit_id = $1 and created_at >= now() - interval '1 day'`,
-          [payload.visitId],
+          [visitId],
         )) as { count: string }[]
         if (Number(usage?.count || 0) >= 100) throw new Error("VISIT_LIMIT")
 
@@ -233,7 +353,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
             `select 1 from funnel_events
               where visit_id = $1 and tool_id = $2 and stage = $3
               limit 1`,
-            [payload.visitId, payload.toolId, required],
+            [visitId, payload.toolId, required],
           )
           if (!prior.length) throw new Error("OUT_OF_ORDER")
         }
@@ -241,12 +361,14 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         await sql(
           `insert into funnel_events (visit_id, tool_id, stage, sequence)
            values ($1, $2, $3, $4)`,
-          [payload.visitId, payload.toolId, payload.stage, payload.sequence],
+          [visitId, payload.toolId, payload.stage, payload.sequence],
         )
       })
     } catch (error: any) {
       if (error?.message === "OUT_OF_ORDER") return json(res, 409, { ok: false, error: "Event stage is out of order" })
-      if (error?.message === "VISIT_LIMIT") return json(res, 429, { ok: false, error: "Daily event limit reached" })
+      if (error?.message === "VISIT_LIMIT" || error?.message === "RATE_LIMIT") {
+        return json(res, 429, { ok: false, error: "Daily event limit reached" })
+      }
       if (error?.code === "23505") return json(res, 200, { ok: true })
       if (isMissingInsightsSchema(error)) return json(res, 200, { ok: true, skipped: true })
       return json(res, 500, { ok: false, error: "Insights unavailable" })
@@ -256,31 +378,32 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
   const payload = parseFeedbackPayload(body)
   if (!payload) return json(res, 400, { ok: false, error: "Invalid feedback" })
+  if (payload.visitId.toLowerCase() !== visitId.toLowerCase()) {
+    return json(res, 401, { ok: false, code: "invalid_visit_token", error: "Visitor token does not match the feedback" })
+  }
 
   try {
     await transact(async (sql) => {
-      await sql(`select pg_advisory_xact_lock(hashtextextended($1, 0))`, [payload.visitId])
+      await consumeInsightLimit(sql, "feedback", identity, 20)
+      await consumeInsightLimit(sql, "feedback-global", "global", 5_000)
+      await cleanExpiredInsights(sql)
+      await sql(`select pg_advisory_xact_lock(hashtextextended($1, 0))`, [visitId])
       const [usage] = (await sql(
         `select count(*)::text as count from product_feedback
           where visit_id = $1 and created_at >= now() - interval '1 day'`,
-        [payload.visitId],
+        [visitId],
       )) as { count: string }[]
       if (Number(usage?.count || 0) >= 5) throw new Error("VISIT_LIMIT")
-      await sql(`alter table product_feedback add column if not exists comment text`).catch(() => {})
       await sql(
         `insert into product_feedback (visit_id, tool_id, sentiment, comment)
          values ($1, $2, $3, $4)`,
-        [payload.visitId, payload.toolId, payload.sentiment, payload.comment ?? null],
-      ).catch(() =>
-        sql(
-          `insert into product_feedback (visit_id, tool_id, sentiment)
-           values ($1, $2, $3)`,
-          [payload.visitId, payload.toolId, payload.sentiment],
-        ),
+        [visitId, payload.toolId, payload.sentiment, payload.comment ?? null],
       )
     })
   } catch (error: any) {
-    if (error?.message === "VISIT_LIMIT") return json(res, 429, { ok: false, error: "Daily feedback limit reached" })
+    if (error?.message === "VISIT_LIMIT" || error?.message === "RATE_LIMIT") {
+      return json(res, 429, { ok: false, error: "Daily feedback limit reached" })
+    }
     if (isMissingInsightsSchema(error)) return json(res, 200, { ok: true, skipped: true })
     return json(res, 500, { ok: false, error: "Feedback unavailable" })
   }

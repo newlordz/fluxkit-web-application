@@ -8,7 +8,10 @@ import {
   MAX_FILES,
   MEMORY_FALLBACK_LIMIT,
   createRoomCode,
+  createSessionHello,
   decodeTransferChunk,
+  deriveTransferHandshakeKey,
+  deriveTransferSessionKey,
   encodeTransferChunk,
   formatBytes,
   getHostPeerId,
@@ -18,6 +21,7 @@ import {
   serializeTransferMessage,
   validateFileOffer,
   validateFileSize,
+  verifySessionHello,
   type FileOffer,
   type TransferIceResult,
   type TransferMessage,
@@ -75,6 +79,17 @@ interface ControlWaiter {
   resolve: () => void
   reject: (error: Error) => void
   timer: ReturnType<typeof setTimeout>
+}
+
+interface TransferHandshake {
+  generation: number
+  localNonce: string
+  remoteNonce: string
+  authenticationKey?: CryptoKey
+  key?: CryptoKey
+  ready: boolean
+  sendSequence: number
+  helloReady: Promise<void>
 }
 
 const delay = (milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds))
@@ -137,6 +152,9 @@ export default function useFileTransfer() {
   const peerRef = useRef<Peer | null>(null)
   const connectionRef = useRef<DataConnection | null>(null)
   const roleRef = useRef<TransferRole | null>(null)
+  const roomCodeRef = useRef("")
+  const handshakeRef = useRef<TransferHandshake | null>(null)
+  const receiveSequenceRef = useRef(0)
   const generationRef = useRef(0)
   const signalingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pathTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
@@ -153,6 +171,7 @@ export default function useFileTransfer() {
   const sendControl = useCallback((message: TransferMessage) => {
     const connection = connectionRef.current
     if (!connection || !connection.open) return false
+    if (!handshakeRef.current?.ready && message.type !== "session-end") return false
     try {
       connection.send(serializeTransferMessage(message))
       return true
@@ -213,12 +232,15 @@ export default function useFileTransfer() {
     clearPathTimer()
     rejectWaiters("The transfer session ended.")
     const connection = connectionRef.current
-    if (connection?.open) sendControl({ v: 1, type: "session-end" })
+    if (connection?.open) sendControl({ v: 2, type: "session-end" })
     connection?.close()
     peerRef.current?.destroy()
     peerRef.current = null
     connectionRef.current = null
     roleRef.current = null
+    roomCodeRef.current = ""
+    handshakeRef.current = null
+    receiveSequenceRef.current = 0
     sendingRef.current = false
     activeTransferRef.current = null
     queueRef.current = []
@@ -288,8 +310,11 @@ export default function useFileTransfer() {
           throw new Error("The transfer was cancelled.")
         }
         const connection = connectionRef.current
-        if (!connection?.open) throw new Error("The connection closed.")
-        connection.send(encodeTransferChunk(chunk))
+        const handshake = handshakeRef.current
+        if (!connection?.open || !handshake?.ready || !handshake.key || handshake.generation !== generation) {
+          throw new Error("The secure connection closed.")
+        }
+        connection.send(await encodeTransferChunk(chunk, handshake.key, handshake.sendSequence++))
         sent += chunk.length
         if (sent >= nextAck) {
           await waitForControl(`${transferId}:ack`, 60_000)
@@ -301,7 +326,7 @@ export default function useFileTransfer() {
           lastProgress = now
         }
       }
-      if (!sendControl({ v: 1, type: "file-end", transferId })) throw new Error("The connection closed.")
+      if (!sendControl({ v: 2, type: "file-end", transferId })) throw new Error("The connection closed.")
       await waitForControl(`${transferId}:complete`, 120_000)
       if (generation !== generationRef.current) throw new Error("The transfer was cancelled.")
       updateOutgoing(transferId, { status: "complete", sent: item.file.size })
@@ -309,7 +334,7 @@ export default function useFileTransfer() {
       if (activeTransferRef.current !== transferId) return
       const message = transferError instanceof Error ? transferError.message : "The transfer failed."
       updateOutgoing(transferId, { status: "error", error: message })
-      sendControl({ v: 1, type: "file-error", transferId, message: message.slice(0, 300) })
+      sendControl({ v: 2, type: "file-error", transferId, message: message.slice(0, 300) })
     } finally {
       if (activeTransferRef.current === transferId) {
         activeTransferRef.current = null
@@ -321,13 +346,19 @@ export default function useFileTransfer() {
 
   const pumpQueueRef = useRef<(generation: number) => void>(() => {})
   pumpQueueRef.current = (generation: number) => {
-    if (sendingRef.current || generation !== generationRef.current || !connectionRef.current?.open) return
+    if (
+      sendingRef.current ||
+      generation !== generationRef.current ||
+      !connectionRef.current?.open ||
+      handshakeRef.current?.generation !== generation ||
+      !handshakeRef.current.ready
+    ) return
     const next = queueRef.current.find((item) => item.status === "queued")
     if (!next) return
     sendingRef.current = true
     activeTransferRef.current = next.transferId
     updateOutgoing(next.transferId, { status: "waiting", sent: 0, error: undefined })
-    if (!sendControl({ v: 1, type: "file-offer", offer: {
+    if (!sendControl({ v: 2, type: "file-offer", offer: {
       transferId: next.transferId,
       name: next.name,
       size: next.size,
@@ -358,23 +389,60 @@ export default function useFileTransfer() {
       connection.close()
       return
     }
+    const handshake: TransferHandshake = {
+      generation,
+      localNonce: "",
+      remoteNonce: "",
+      ready: false,
+      sendSequence: 0,
+      helloReady: Promise.resolve(),
+    }
     connectionRef.current = connection
+    handshakeRef.current = handshake
+    receiveSequenceRef.current = 0
     setStatus("connecting")
     setPath("connecting")
     setError("")
+
+    const failHandshake = (message: string) => {
+      if (generation !== generationRef.current || handshakeRef.current !== handshake) return
+      handshakeRef.current = null
+      sendControl({ v: 2, type: "session-end" })
+      setStatus(roleRef.current === "send" ? "hosting" : "error")
+      setError(message)
+      connection.close()
+    }
+
     signalingTimerRef.current = setTimeout(() => {
       if (generation === generationRef.current && !connection.open) {
-        leaveRoom()
-        setStatus("error")
-        setError("The devices could not connect within 45 seconds. Check the code and try again.")
+        failHandshake("The devices could not connect within 45 seconds. Check the code and try again.")
       }
     }, 45_000)
 
     connection.on("open", () => {
-      if (generation !== generationRef.current) return
+      if (generation !== generationRef.current || handshakeRef.current !== handshake) return
       clearSignalingTimer()
-      sendControl({ v: 1, type: "session-hello", role: roleRef.current || expectedRole, deviceName: getDeviceName() })
       startPathMonitor(connection, generation)
+      signalingTimerRef.current = setTimeout(() => {
+        if (generation === generationRef.current && !handshake.ready) {
+          failHandshake("The devices could not complete the secure transfer handshake. Check the code and try again.")
+        }
+      }, 15_000)
+      handshake.helloReady = (async () => {
+        const authenticationKey = await deriveTransferHandshakeKey(roomCodeRef.current)
+        if (generation !== generationRef.current || handshakeRef.current !== handshake) return
+        const hello = await createSessionHello(
+          roleRef.current || expectedRole,
+          getDeviceName(),
+          authenticationKey,
+        )
+        if (generation !== generationRef.current || handshakeRef.current !== handshake || !connection.open) return
+        handshake.authenticationKey = authenticationKey
+        handshake.localNonce = hello.nonce
+        connection.send(serializeTransferMessage(hello))
+      })().catch((handshakeError) => {
+        failHandshake(handshakeError instanceof Error ? handshakeError.message : "The secure transfer handshake failed.")
+      })
     })
     connection.on("data", (data) => {
       if (generation !== generationRef.current) return
@@ -387,15 +455,21 @@ export default function useFileTransfer() {
         .catch((dataError) => {
           if (generation !== generationRef.current) return
           const message = dataError instanceof Error ? dataError.message : "The transfer could not be read."
+          handshakeRef.current = null
+          sendControl({ v: 2, type: "session-end" })
+          setStatus(roleRef.current === "send" ? "hosting" : "error")
           setError(message)
-          sendControl({ v: 1, type: "session-end" })
-          leaveRoom()
+          connection.close()
         })
     })
     connection.on("close", () => {
       if (generation !== generationRef.current) return
+      const rejected = handshakeRef.current !== handshake
       clearSignalingTimer()
       clearPathTimer()
+      if (connectionRef.current === connection) connectionRef.current = null
+      handshakeRef.current = null
+      receiveSequenceRef.current = 0
       rejectWaiters("The other device disconnected.")
       sendingRef.current = false
       activeTransferRef.current = null
@@ -408,7 +482,7 @@ export default function useFileTransfer() {
       setIncomingOffer(null)
       setActiveReceive(null)
       setRemoteDeviceName("")
-      setStatus("disconnected")
+      setStatus(rejected ? (roleRef.current === "send" ? "hosting" : "error") : "disconnected")
     })
     connection.on("error", (connectionError) => {
       if (generation !== generationRef.current) return
@@ -416,7 +490,7 @@ export default function useFileTransfer() {
       setStatus("error")
     })
     void connection.peerConnection.getStats().catch(() => {})
-  }, [abandonReceiver, clearPathTimer, clearSignalingTimer, leaveRoom, rejectWaiters, sendControl, startPathMonitor])
+  }, [abandonReceiver, clearPathTimer, clearSignalingTimer, rejectWaiters, sendControl, startPathMonitor])
 
   const startHost = useCallback(async (requestedCode?: string) => {
     leaveRoom()
@@ -427,6 +501,7 @@ export default function useFileTransfer() {
       return
     }
     roleRef.current = "send"
+    roomCodeRef.current = code
     setRole("send")
     setRoomCode(code)
     setStatus("preparing")
@@ -497,6 +572,7 @@ export default function useFileTransfer() {
     leaveRoom()
     const generation = generationRef.current
     roleRef.current = "receive"
+    roomCodeRef.current = code
     setRole("receive")
     setRoomCode(code)
     setStatus("preparing")
@@ -605,7 +681,7 @@ export default function useFileTransfer() {
   const cancelTransfer = useCallback((transferId?: string) => {
     const id = transferId || activeTransferRef.current || receiverRef.current?.offer.transferId
     if (!id) return
-    sendControl({ v: 1, type: "transfer-cancel", transferId: id })
+    sendControl({ v: 2, type: "transfer-cancel", transferId: id })
     if (roleRef.current === "receive" && receiverRef.current?.offer.transferId === id) {
       discardTransferRef.current = id
       setActiveReceive(null)
@@ -657,7 +733,7 @@ export default function useFileTransfer() {
     pendingOfferRef.current = null
     setIncomingOffer(null)
     if (!accepted) {
-      sendControl({ v: 1, type: "file-response", transferId: offer.transferId, accepted: false, reason: "Declined on this device." })
+      sendControl({ v: 2, type: "file-response", transferId: offer.transferId, accepted: false, reason: "Declined on this device." })
       return
     }
     try {
@@ -673,14 +749,14 @@ export default function useFileTransfer() {
       }
       receiverRef.current = receiver
       setActiveReceive({ offer, received: 0, status: "receiving" })
-      if (!sendControl({ v: 1, type: "file-response", transferId: offer.transferId, accepted: true })) {
+      if (!sendControl({ v: 2, type: "file-response", transferId: offer.transferId, accepted: true })) {
         await abandonReceiver(true)
         setActiveReceive(null)
       }
     } catch (receiveError) {
       if (generation !== generationRef.current) return
       const message = receiveError instanceof Error ? receiveError.message : "The file could not be saved."
-      sendControl({ v: 1, type: "file-response", transferId: offer.transferId, accepted: false, reason: message.slice(0, 300) })
+      sendControl({ v: 2, type: "file-response", transferId: offer.transferId, accepted: false, reason: message.slice(0, 300) })
       setError(message)
     }
   }, [abandonReceiver, disposeReceiver, prepareReceiver, sendControl])
@@ -691,26 +767,42 @@ export default function useFileTransfer() {
       return
     }
     discardTransferRef.current = receiver.offer.transferId
-    sendControl({ v: 1, type: "file-error", transferId: receiver.offer.transferId, message: message.slice(0, 300) })
+    sendControl({ v: 2, type: "file-error", transferId: receiver.offer.transferId, message: message.slice(0, 300) })
     setActiveReceive({ offer: receiver.offer, received: receiver.received, status: "error", error: message })
     await abandonReceiver(true)
   }, [abandonReceiver, disposeReceiver, sendControl])
 
   const receiveChunk = useCallback(async (data: unknown) => {
-    const receiver = receiverRef.current
     if (!(data instanceof ArrayBuffer)) return
+    const receiver = receiverRef.current
+    const handshake = handshakeRef.current
+    if (!handshake?.ready || !handshake.key || handshake.generation !== generationRef.current) {
+      throw new Error("The secure connection is not ready.")
+    }
     if (!receiver) {
-      if (discardTransferRef.current) return
-      sendControl({ v: 1, type: "session-end" })
+      if (!discardTransferRef.current) throw new Error("Unexpected file data arrived from the sender.")
+      const discarded = await decodeTransferChunk(data, handshake.key, receiveSequenceRef.current)
+      if (handshakeRef.current !== handshake || handshake.generation !== generationRef.current) return
+      if (!discarded?.valid) throw new Error("A discarded file chunk failed its authenticity check.")
+      receiveSequenceRef.current += 1
       return
     }
     if (receiver.generation !== generationRef.current) {
       await disposeReceiver(receiver, true)
       return
     }
-    const decoded = decodeTransferChunk(data)
+    const decoded = await decodeTransferChunk(data, handshake.key, receiveSequenceRef.current)
     if (!decoded?.valid) {
-      await failReceiver(receiver, "A file chunk failed its integrity check.")
+      await failReceiver(receiver, "A file chunk failed its authenticity or sequence check.")
+      return
+    }
+    if (receiver.generation !== generationRef.current) {
+      await disposeReceiver(receiver, true)
+      return
+    }
+    receiveSequenceRef.current += 1
+    if (receiverRef.current !== receiver) {
+      await disposeReceiver(receiver, true)
       return
     }
     if (receiver.received + decoded.data.length > receiver.offer.size) {
@@ -730,7 +822,7 @@ export default function useFileTransfer() {
       }
       receiver.received += decoded.data.length
       if (receiver.received - (receiver.lastAck || 0) >= ACK_INTERVAL) {
-        sendControl({ v: 1, type: "chunk-ack", transferId: receiver.offer.transferId, bytes: receiver.received })
+        sendControl({ v: 2, type: "chunk-ack", transferId: receiver.offer.transferId, bytes: receiver.received })
         receiver.lastAck = receiver.received
       }
       setActiveReceive({ offer: receiver.offer, received: receiver.received, status: "receiving" })
@@ -770,48 +862,74 @@ export default function useFileTransfer() {
       }
       setReceived((items) => [...items, receivedFile])
       setActiveReceive(null)
-      sendControl({ v: 1, type: "file-complete", transferId })
+      sendControl({ v: 2, type: "file-complete", transferId })
     } catch (finishError) {
       await failReceiver(receiver, finishError instanceof Error ? finishError.message : "The received file could not be opened.")
     }
   }, [disposeReceiver, failReceiver, sendControl])
 
   dataHandlerRef.current = async (data: unknown) => {
+    const handshake = handshakeRef.current
+    if (!handshake || handshake.generation !== generationRef.current) return
     if (data instanceof ArrayBuffer) {
+      if (!handshake.ready || !handshake.key) {
+        throw new Error("File data arrived before the secure transfer handshake completed.")
+      }
       await receiveChunk(data)
       return
     }
     if (typeof data !== "string") return
     const message = parseTransferMessage(data)
-    if (!message) return
+    if (!message) throw new Error("The other device used an unsupported or malformed transfer protocol.")
     const connection = connectionRef.current
     if (!connection?.open) return
+    if (message.type === "session-end") {
+      connection.close()
+      return
+    }
     if (message.type === "session-hello") {
-      const expected = roleRef.current === "send" ? "receive" : "send"
-      if (message.role !== expected) {
-        sendControl({ v: 1, type: "session-end" })
-        leaveRoom()
-        return
+      if (handshake.ready || handshake.remoteNonce) {
+        throw new Error("The secure transfer handshake was replayed.")
       }
+      await handshake.helloReady
+      if (handshakeRef.current !== handshake || handshake.generation !== generationRef.current) return
+      if (!handshake.authenticationKey || !handshake.localNonce) {
+        throw new Error("The local secure transfer handshake is not ready.")
+      }
+      const expectedRole = roleRef.current === "send" ? "receive" : "send"
+      const localRole = roleRef.current || (expectedRole === "receive" ? "send" : "receive")
+      if (!await verifySessionHello(message, expectedRole, handshake.authenticationKey)) {
+        throw new Error("The transfer code could not be verified. Ask the other device to check its code.")
+      }
+      const key = await deriveTransferSessionKey(
+        roomCodeRef.current,
+        handshake.localNonce,
+        message.nonce,
+        localRole,
+      )
+      if (handshakeRef.current !== handshake || handshake.generation !== generationRef.current) return
+      handshake.remoteNonce = message.nonce
+      handshake.key = key
+      handshake.ready = true
+      clearSignalingTimer()
       setRemoteDeviceName(message.deviceName)
       setStatus("connected")
       setSignalingReady(true)
       pumpQueueRef.current(generationRef.current)
       return
     }
-    if (message.type === "session-end") {
-      connection.close()
-      return
+    if (!handshake.ready) {
+      throw new Error("A transfer message arrived before the secure handshake completed.")
     }
     if (message.type === "file-offer" && roleRef.current === "receive") {
       discardTransferRef.current = null
       if (pendingOfferRef.current || receiverRef.current) {
-        sendControl({ v: 1, type: "file-response", transferId: message.offer.transferId, accepted: false, reason: "Another file is already pending." })
+        sendControl({ v: 2, type: "file-response", transferId: message.offer.transferId, accepted: false, reason: "Another file is already pending." })
         return
       }
       const offer = validateFileOffer(message.offer)
       if (!offer) {
-        sendControl({ v: 1, type: "file-response", transferId: message.offer.transferId, accepted: false, reason: "The file details were invalid." })
+        sendControl({ v: 2, type: "file-response", transferId: message.offer.transferId, accepted: false, reason: "The file details were invalid." })
         return
       }
       pendingOfferRef.current = offer

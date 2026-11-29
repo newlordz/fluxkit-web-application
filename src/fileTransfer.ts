@@ -2,13 +2,16 @@ export const MAX_FILE_BYTES = 1024 ** 3
 export const MAX_FILES = 20
 export const ROOM_CODE_LENGTH = 10
 export const ROOM_PREFIX = "mpdrop-"
-export const TRANSFER_VERSION = 1
+export const TRANSFER_VERSION = 2
 export const CHUNK_SIZE = 128 * 1024
+export const CHUNK_FRAME_OVERHEAD = 40
+export const HANDSHAKE_ITERATIONS = 100_000
 export const ACK_INTERVAL = 4 * 1024 * 1024
 export const BUFFER_HIGH_WATER = 2 * 1024 * 1024
 export const MEMORY_FALLBACK_LIMIT = 128 * 1024 * 1024
 
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+const HANDSHAKE_VALUE_PATTERN = /^[A-Za-z0-9_-]{43}$/
 const DEFAULT_STUN_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun.cloudflare.com:3478" },
@@ -26,15 +29,22 @@ export interface FileOffer {
 }
 
 export type TransferMessage =
-  | { v: 1; type: "session-hello"; role: TransferRole; deviceName: string }
-  | { v: 1; type: "session-end" }
-  | { v: 1; type: "file-offer"; offer: FileOffer }
-  | { v: 1; type: "file-response"; transferId: string; accepted: boolean; reason?: string }
-  | { v: 1; type: "chunk-ack"; transferId: string; bytes: number }
-  | { v: 1; type: "file-end"; transferId: string }
-  | { v: 1; type: "file-complete"; transferId: string }
-  | { v: 1; type: "file-error"; transferId: string; message: string }
-  | { v: 1; type: "transfer-cancel"; transferId?: string }
+  | {
+      v: 2
+      type: "session-hello"
+      role: TransferRole
+      deviceName: string
+      nonce: string
+      proof: string
+    }
+  | { v: 2; type: "session-end" }
+  | { v: 2; type: "file-offer"; offer: FileOffer }
+  | { v: 2; type: "file-response"; transferId: string; accepted: boolean; reason?: string }
+  | { v: 2; type: "chunk-ack"; transferId: string; bytes: number }
+  | { v: 2; type: "file-end"; transferId: string }
+  | { v: 2; type: "file-complete"; transferId: string }
+  | { v: 2; type: "file-error"; transferId: string; message: string }
+  | { v: 2; type: "transfer-cancel"; transferId?: string }
 
 export interface TransferIceResult {
   servers: RTCIceServer[]
@@ -140,16 +150,27 @@ export function parseTransferMessage(value: string): TransferMessage | null {
         (message.role !== "send" && message.role !== "receive") ||
         typeof message.deviceName !== "string" ||
         !message.deviceName ||
-        message.deviceName.length > 120
+        message.deviceName.length > 120 ||
+        typeof message.nonce !== "string" ||
+        !HANDSHAKE_VALUE_PATTERN.test(message.nonce) ||
+        typeof message.proof !== "string" ||
+        !HANDSHAKE_VALUE_PATTERN.test(message.proof)
       ) {
         return null
       }
-      return { v: 1, type: "session-hello", role: message.role, deviceName: message.deviceName }
+      return {
+        v: 2,
+        type: "session-hello",
+        role: message.role,
+        deviceName: message.deviceName,
+        nonce: message.nonce,
+        proof: message.proof,
+      }
     }
-    if (message.type === "session-end") return { v: 1, type: "session-end" }
+    if (message.type === "session-end") return { v: 2, type: "session-end" }
     if (message.type === "file-offer") {
       const offer = validateFileOffer(message.offer)
-      return offer ? { v: 1, type: "file-offer", offer } : null
+      return offer ? { v: 2, type: "file-offer", offer } : null
     }
     if (message.type === "file-response") {
       if (
@@ -163,7 +184,7 @@ export function parseTransferMessage(value: string): TransferMessage | null {
         return null
       }
       return {
-        v: 1,
+        v: 2,
         type: "file-response",
         transferId: message.transferId,
         accepted: message.accepted,
@@ -182,7 +203,7 @@ export function parseTransferMessage(value: string): TransferMessage | null {
       ) {
         return null
       }
-      return { v: 1, type: "chunk-ack", transferId: message.transferId, bytes: message.bytes }
+      return { v: 2, type: "chunk-ack", transferId: message.transferId, bytes: message.bytes }
     }
     if (
       message.type === "file-end" ||
@@ -199,8 +220,8 @@ export function parseTransferMessage(value: string): TransferMessage | null {
         return null
       }
       return message.type === "file-error"
-        ? { v: 1, type: "file-error", transferId: message.transferId, message: message.message as string }
-        : { v: 1, type: message.type, transferId: message.transferId }
+        ? { v: 2, type: "file-error", transferId: message.transferId, message: message.message as string }
+        : { v: 2, type: message.type, transferId: message.transferId }
     }
     if (message.type === "transfer-cancel") {
       if (
@@ -211,7 +232,7 @@ export function parseTransferMessage(value: string): TransferMessage | null {
       ) {
         return null
       }
-      return { v: 1, type: "transfer-cancel", transferId: message.transferId }
+      return { v: 2, type: "transfer-cancel", transferId: message.transferId }
     }
     return null
   } catch {
@@ -219,40 +240,171 @@ export function parseTransferMessage(value: string): TransferMessage | null {
   }
 }
 
-const CRC_TABLE = (() => {
-  const table = new Uint32Array(256)
-  for (let index = 0; index < 256; index++) {
-    let value = index
-    for (let bit = 0; bit < 8; bit++) value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1
-    table[index] = value >>> 0
+function bytesToBase64Url(value: Uint8Array): string {
+  let binary = ""
+  for (const byte of value) binary += String.fromCharCode(byte)
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "")
+}
+
+function base64UrlToBytes(value: string): Uint8Array<ArrayBuffer> {
+  if (!HANDSHAKE_VALUE_PATTERN.test(value)) throw new Error("Invalid handshake value")
+  const binary = atob(value.replace(/-/g, "+").replace(/_/g, "/"))
+  return Uint8Array.from(binary, (character) => character.charCodeAt(0))
+}
+
+async function deriveTransferKey(
+  roomCode: string,
+  salt: string,
+  usages: KeyUsage[],
+): Promise<CryptoKey> {
+  if (normalizeRoomCode(roomCode).length !== ROOM_CODE_LENGTH) {
+    throw new Error("A complete room code is required")
   }
-  return table
-})()
-
-export function crc32(value: Uint8Array): number {
-  let crc = 0xffffffff
-  for (const byte of value) crc = CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8)
-  return (crc ^ 0xffffffff) >>> 0
+  const material = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(normalizeRoomCode(roomCode)),
+    "PBKDF2",
+    false,
+    ["deriveKey"],
+  )
+  const algorithm = usages.includes("sign")
+    ? { name: "HMAC", hash: "SHA-256", length: 256 }
+    : { name: "AES-GCM", length: 256 }
+  return crypto.subtle.deriveKey(
+    {
+      name: "PBKDF2",
+      salt: new TextEncoder().encode(salt),
+      iterations: HANDSHAKE_ITERATIONS,
+      hash: "SHA-256",
+    },
+    material,
+    algorithm,
+    false,
+    usages,
+  )
 }
 
-export function encodeTransferChunk(value: Uint8Array): ArrayBuffer {
-  const frame = new Uint8Array(value.length + 4)
-  new DataView(frame.buffer).setUint32(0, crc32(value), false)
-  frame.set(value, 4)
-  return frame.buffer
+export function deriveTransferHandshakeKey(roomCode: string): Promise<CryptoKey> {
+  return deriveTransferKey(roomCode, "masterfilepro-transfer:v2:authentication", ["sign", "verify"])
 }
 
-export function decodeTransferChunk(value: ArrayBuffer | ArrayBufferView): {
-  data: Uint8Array
-  valid: boolean
-} | null {
-  const bytes = value instanceof ArrayBuffer
+export function deriveTransferSessionKey(
+  roomCode: string,
+  localNonce: string,
+  remoteNonce: string,
+  localRole: TransferRole,
+): Promise<CryptoKey> {
+  const hostNonce = localRole === "send" ? localNonce : remoteNonce
+  const receiverNonce = localRole === "receive" ? localNonce : remoteNonce
+  return deriveTransferKey(
+    roomCode,
+    `masterfilepro-transfer:v2:${hostNonce}:${receiverNonce}:payload`,
+    ["encrypt", "decrypt"],
+  )
+}
+
+function handshakeProof(role: TransferRole, deviceName: string, nonce: string): string {
+  return `masterfilepro-transfer:v2:hello:${role}:${deviceName}:${nonce}`
+}
+
+export async function createSessionHello(
+  role: TransferRole,
+  deviceName: string,
+  key: CryptoKey,
+): Promise<Extract<TransferMessage, { type: "session-hello" }>> {
+  const nonce = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)))
+  const proof = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(handshakeProof(role, deviceName, nonce)),
+  )
+  return {
+    v: 2,
+    type: "session-hello",
+    role,
+    deviceName,
+    nonce,
+    proof: bytesToBase64Url(new Uint8Array(proof)),
+  }
+}
+
+export async function verifySessionHello(
+  message: Extract<TransferMessage, { type: "session-hello" }>,
+  expectedRole: TransferRole,
+  key: CryptoKey,
+): Promise<boolean> {
+  if (message.role !== expectedRole) return false
+  try {
+    return await crypto.subtle.verify(
+      "HMAC",
+      key,
+      base64UrlToBytes(message.proof),
+      new TextEncoder().encode(handshakeProof(message.role, message.deviceName, message.nonce)),
+    )
+  } catch {
+    return false
+  }
+}
+
+const CHUNK_MAGIC = new Uint8Array([0x4d, 0x50, 0x46, 0x32])
+const CHUNK_HEADER_BYTES = 24
+
+export async function encodeTransferChunk(
+  value: Uint8Array,
+  key: CryptoKey,
+  sequence: number,
+): Promise<ArrayBuffer> {
+  if (!Number.isSafeInteger(sequence) || sequence < 0) throw new Error("Invalid chunk sequence")
+  if (value.length > CHUNK_SIZE) throw new Error("Transfer chunk is too large")
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const frame = new Uint8Array(CHUNK_HEADER_BYTES)
+  frame.set(CHUNK_MAGIC, 0)
+  new DataView(frame.buffer).setBigUint64(4, BigInt(sequence), false)
+  frame.set(iv, 12)
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: frame, tagLength: 128 },
+    key,
+    new Uint8Array(value),
+  )
+  const encrypted = new Uint8Array(CHUNK_HEADER_BYTES + ciphertext.byteLength)
+  encrypted.set(frame)
+  encrypted.set(new Uint8Array(ciphertext), CHUNK_HEADER_BYTES)
+  return encrypted.buffer
+}
+
+export async function decodeTransferChunk(
+  value: ArrayBuffer | ArrayBufferView,
+  key: CryptoKey,
+  expectedSequence: number,
+): Promise<{ data: Uint8Array; valid: boolean } | null> {
+  const bytes = new Uint8Array(value instanceof ArrayBuffer
     ? new Uint8Array(value)
-    : new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
-  if (bytes.length < 4 || bytes.length > CHUNK_SIZE + 4) return null
-  const expected = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, false)
-  const data = bytes.subarray(4)
-  return { data, valid: crc32(data) === expected }
+    : new Uint8Array(value.buffer, value.byteOffset, value.byteLength))
+  if (
+    bytes.length < CHUNK_HEADER_BYTES + 16 ||
+    bytes.length > CHUNK_SIZE + CHUNK_FRAME_OVERHEAD ||
+    !CHUNK_MAGIC.every((byte, index) => bytes[index] === byte)
+  ) {
+    return null
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const sequence = view.getBigUint64(4, false)
+  if (sequence !== BigInt(expectedSequence)) return { data: new Uint8Array(), valid: false }
+  try {
+    const plaintext = await crypto.subtle.decrypt(
+      {
+        name: "AES-GCM",
+        iv: bytes.subarray(12, CHUNK_HEADER_BYTES),
+        additionalData: bytes.subarray(0, CHUNK_HEADER_BYTES),
+        tagLength: 128,
+      },
+      key,
+      bytes.subarray(CHUNK_HEADER_BYTES),
+    )
+    return { data: new Uint8Array(plaintext), valid: true }
+  } catch {
+    return { data: new Uint8Array(), valid: false }
+  }
 }
 
 export function formatBytes(bytes: number): string {

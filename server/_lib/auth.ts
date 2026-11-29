@@ -40,16 +40,13 @@ export interface AuthUser {
   pro_status: "none" | "pending" | "active"
   unlocked_tools: string[]
   must_reset_password: boolean
+  email_verified: boolean
 }
 
 type UserCredential = AuthUser & CredentialRow & {
   avatar: string | null
   failed_attempts: number
   locked_until: string | null
-}
-
-export function hashPassword(password: string, salt: string): string {
-  return crypto.createHash("sha256").update(`${salt}:${password}`).digest("hex")
 }
 
 export function generateSalt(): string {
@@ -85,8 +82,8 @@ async function scryptMatch(stored: string, password: string): Promise<boolean> {
 export async function findUserByEmail(email: string): Promise<UserCredential | null> {
   const rows = await queryAuthoritative<UserCredential>(
     `select id, email, name, avatar, provider, google_sub, role, subscription_tier, pro_status,
-            unlocked_tools, must_reset_password, password_salt, password_hash,
-            failed_attempts, locked_until
+            unlocked_tools, must_reset_password, (email_verified_at is not null) as email_verified,
+            password_salt, password_hash, failed_attempts, locked_until
        from users where email = $1 limit 1`,
     [email.trim().toLowerCase()],
   )
@@ -94,10 +91,8 @@ export async function findUserByEmail(email: string): Promise<UserCredential | n
 }
 
 export async function verifyPassword(user: CredentialRow, password: string): Promise<boolean> {
-  if (!user.password_hash) return false
-  if (user.password_hash.startsWith(`${SCRYPT}$`)) return scryptMatch(user.password_hash, password)
-  if (!user.password_salt) return false
-  return timingSafeEqualHex(hashPassword(password, user.password_salt), user.password_hash)
+  if (!user.password_hash?.startsWith(`${SCRYPT}$`)) return false
+  return scryptMatch(user.password_hash, password)
 }
 
 export function needsPasswordUpgrade(user: { password_hash: string | null }): boolean {
@@ -140,10 +135,11 @@ export async function currentUser(req: IncomingMessage): Promise<AuthUser | null
   const hash = hashSessionToken(token)
   const rows = await queryAuthoritative<AuthUser>(
     `select u.id, u.email, u.name, u.provider, u.role, u.subscription_tier, u.pro_status,
-            u.unlocked_tools, u.must_reset_password
+            u.unlocked_tools, u.must_reset_password, (u.email_verified_at is not null) as email_verified
        from sessions s
        join users u on u.id = s.user_id
       where s.token = $1 and s.revoked_at is null and s.expires_at > now()
+        and (u.password_hash is null or u.password_hash like 'scrypt$%')
       limit 1`,
     [hash],
   )
@@ -168,13 +164,15 @@ export async function authenticatePassword(
 ): Promise<
   | { status: "invalid" }
   | { status: "locked" }
+  | { status: "password_reset_required" }
   | { status: "ok"; user: AuthUser; token: string; expiresAt: Date }
 > {
   const cleanEmail = email.trim().toLowerCase()
   const result = await transact(async (sql) => {
     const [user] = await sql<UserCredential>(
       `select id, email, name, provider, role, subscription_tier, pro_status, unlocked_tools,
-              must_reset_password, password_salt, password_hash, failed_attempts, locked_until
+              must_reset_password, (email_verified_at is not null) as email_verified,
+              password_salt, password_hash, failed_attempts, locked_until
          from users where email = $1 for update`,
       [cleanEmail],
     )
@@ -185,6 +183,10 @@ export async function authenticatePassword(
     if (isLocked(user)) {
       await verifyPassword({ password_salt: "salt", password_hash: DUMMY_HASH }, password)
       return { status: "locked" as const }
+    }
+
+    if (needsPasswordUpgrade(user)) {
+      return { status: "password_reset_required" as const }
     }
 
     if (!(await verifyPassword(user, password))) {
@@ -199,24 +201,12 @@ export async function authenticatePassword(
       return { status: "invalid" as const }
     }
 
-    let mustReset = user.must_reset_password
-    if (needsPasswordUpgrade(user)) {
-      const salt = generateSalt()
-      const hash = await hashPasswordScrypt(password, salt)
-      await sql(
-        `update users set password_salt = $2, password_hash = $3, must_reset_password = true,
-                failed_attempts = 0, locked_until = null, last_login_at = now(), updated_at = now()
-          where id = $1`,
-        [user.id, salt, hash],
-      )
-      mustReset = true
-    } else {
-      await sql(
-        `update users set failed_attempts = 0, locked_until = null, last_login_at = now(), updated_at = now()
-          where id = $1`,
-        [user.id],
-      )
-    }
+    const mustReset = user.must_reset_password
+    await sql(
+      `update users set failed_attempts = 0, locked_until = null, last_login_at = now(), updated_at = now()
+        where id = $1`,
+      [user.id],
+    )
 
     const session = await issueSession(sql, user.id)
     return {
@@ -236,11 +226,14 @@ export async function consumeAuthRateLimit(
   windowSeconds: number,
   subject = "",
 ): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
-  const forwarded = req.headers["x-vercel-forwarded-for"] || req.headers["x-forwarded-for"]
-  const ip = String(forwarded || req.socket?.remoteAddress || "unknown").split(",")[0].trim()
+  const forwarded = req.headers["x-vercel-forwarded-for"]
+  const ip = String(forwarded || req.socket?.remoteAddress || "unknown").split(",")[0].trim().slice(0, 128)
+  // An account-scoped bucket omits the address on purpose: the same email must
+  // stay throttled even when a VPN gives the caller a new IP. Callers that do
+  // not know the account keep using the address bucket.
   const key = crypto
     .createHmac("sha256", process.env.SUPABASE_DB_URL || "masterfilepro-auth-rate-limit")
-    .update(`${action}:${subject}:${ip}`)
+    .update(subject ? `${action}:${subject}` : `${action}:${ip}`)
     .digest("hex")
   const [row] = await queryAuthoritative<{ attempts: number; retry_after_seconds: number }>(
     `with pruned as (
@@ -320,6 +313,40 @@ export async function changePasswordWithCurrent(
   })
 }
 
+export async function verifyCurrentPassword(
+  userId: string,
+  currentPassword: string,
+): Promise<boolean> {
+  if (!currentPassword || currentPassword.length > 1024) return false
+  return transact(async (sql) => {
+    const [row] = await sql<CredentialRow & { failed_attempts: number; locked_until: string | null }>(
+      `select password_salt, password_hash, failed_attempts, locked_until
+         from users where id = $1 for update`,
+      [userId],
+    )
+    if (!row || isLocked(row) || needsPasswordUpgrade(row)) {
+      await verifyPassword({ password_salt: "salt", password_hash: DUMMY_HASH }, currentPassword)
+      return false
+    }
+    if (!(await verifyPassword(row, currentPassword))) {
+      await sql(
+        `update users
+           set failed_attempts = case when failed_attempts + 1 >= $2 then 0 else failed_attempts + 1 end,
+               locked_until = case when failed_attempts + 1 >= $2 then now() + make_interval(mins => $3) else locked_until end,
+               updated_at = now()
+         where id = $1`,
+        [userId, MAX_FAILED_ATTEMPTS, LOCK_MINUTES],
+      )
+      return false
+    }
+    await sql(
+      `update users set failed_attempts = 0, locked_until = null, updated_at = now() where id = $1`,
+      [userId],
+    )
+    return true
+  })
+}
+
 export async function setInitialGooglePassword(
   userId: string,
   newPassword: string,
@@ -337,6 +364,18 @@ export async function setInitialGooglePassword(
   })
 }
 
+const VERIFICATION_MINUTES = 30
+const MAX_VERIFICATION_ATTEMPTS = 5
+const VERIFICATION_COOLDOWN_SECONDS = 60
+const RESET_HASH_PREFIX = "hmac-sha256$"
+
+function hashResetCode(code: string, salt: string): string {
+  const secret = process.env.PASSWORD_RESET_SECRET || process.env.SUPABASE_DB_URL
+  if (!secret) throw new Error("Password recovery is not configured")
+  const digest = crypto.createHmac("sha256", secret).update(`${salt}:${code}`).digest("hex")
+  return `${RESET_HASH_PREFIX}${digest}`
+}
+
 export async function createResetCode(userId: string, email: string): Promise<string> {
   const code = String(crypto.randomInt(100000, 1000000))
   const salt = generateSalt()
@@ -349,7 +388,7 @@ export async function createResetCode(userId: string, email: string): Promise<st
     await sql(
       `insert into password_resets (user_id, email, code_salt, code_hash, expires_at)
        values ($1, $2, $3, $4, now() + make_interval(mins => $5))`,
-      [userId, email, salt, hashPassword(code, salt), RESET_MINUTES],
+      [userId, email, salt, hashResetCode(code, salt), RESET_MINUTES],
     )
   })
   return code
@@ -391,7 +430,13 @@ export async function resetPasswordWithCode(
       return { ok: false, error: "Too many failed attempts. Please request a new code." }
     }
 
-    if (!timingSafeEqualHex(row.code_hash, hashPassword(code, row.code_salt))) {
+    if (
+      !row.code_hash.startsWith(RESET_HASH_PREFIX) ||
+      !timingSafeEqualHex(
+        row.code_hash.slice(RESET_HASH_PREFIX.length),
+        hashResetCode(code, row.code_salt).slice(RESET_HASH_PREFIX.length),
+      )
+    ) {
       const exhausted = row.attempts + 1 >= MAX_RESET_ATTEMPTS
       await sql(
         `update password_resets set attempts = attempts + 1,
@@ -406,6 +451,111 @@ export async function resetPasswordWithCode(
     }
 
     await writePasswordChange(sql, row.user_id, salt, hash, "auth.password.reset", row.user_id)
+    return { ok: true, userId: row.user_id }
+  })
+}
+
+function hashVerificationCode(code: string, salt: string): string {
+  const secret =
+    process.env.EMAIL_VERIFICATION_SECRET || process.env.PASSWORD_RESET_SECRET || process.env.SUPABASE_DB_URL
+  if (!secret) throw new Error("Email verification is not configured")
+  const digest = crypto.createHmac("sha256", secret).update(`${salt}:${code}`).digest("hex")
+  return `${RESET_HASH_PREFIX}${digest}`
+}
+
+export async function createVerificationCode(userId: string, email: string): Promise<string> {
+  const code = String(crypto.randomInt(100000, 1000000))
+  const salt = generateSalt()
+  await transact(async (sql) => {
+    await sql(`select id from users where id = $1 for update`, [userId])
+    await sql(`update email_verifications set used_at = now() where user_id = $1 and used_at is null`, [userId])
+    await sql(
+      `insert into email_verifications (user_id, email, code_salt, code_hash, expires_at)
+       values ($1, $2, $3, $4, now() + make_interval(mins => $5))`,
+      [userId, email, salt, hashVerificationCode(code, salt), VERIFICATION_MINUTES],
+    )
+  })
+  return code
+}
+
+/** Seconds left before another verification email may be sent for this account. */
+export async function verificationCooldownSeconds(userId: string): Promise<number> {
+  const [row] = await queryAuthoritative<{ retry_after_seconds: number }>(
+    `select greatest(0, ceil(extract(epoch from created_at + make_interval(secs => $2) - now())))::int
+              as retry_after_seconds
+       from email_verifications
+      where user_id = $1 and used_at is null
+      order by created_at desc limit 1`,
+    [userId, VERIFICATION_COOLDOWN_SECONDS],
+  )
+  return Math.max(0, Number(row?.retry_after_seconds || 0))
+}
+
+export async function verifyEmailWithCode(
+  email: string,
+  code: string,
+): Promise<{ ok: boolean; error?: string; userId?: string }> {
+  return transact(async (sql) => {
+    const [row] = await sql<{
+      id: string
+      user_id: string
+      code_salt: string
+      code_hash: string
+      attempts: number
+    }>(
+      `select v.id, v.user_id, v.code_salt, v.code_hash, v.attempts
+         from email_verifications v
+         join users u on u.id = v.user_id
+        where lower(v.email::text) = lower($1)
+          and lower(u.email::text) = lower(v.email::text)
+          and v.used_at is null and v.expires_at > now()
+        order by v.created_at desc
+        limit 1
+        for update of v, u`,
+      [email.trim().toLowerCase()],
+    )
+    if (!row) return { ok: false, error: "That code is invalid or has expired. Request a new one." }
+
+    if (row.attempts >= MAX_VERIFICATION_ATTEMPTS) {
+      await sql(
+        `update email_verifications set used_at = now() where user_id = $1 and used_at is null`,
+        [row.user_id],
+      )
+      return { ok: false, error: "Too many failed attempts. Request a new code." }
+    }
+
+    if (
+      !row.code_hash.startsWith(RESET_HASH_PREFIX) ||
+      !timingSafeEqualHex(
+        row.code_hash.slice(RESET_HASH_PREFIX.length),
+        hashVerificationCode(code, row.code_salt).slice(RESET_HASH_PREFIX.length),
+      )
+    ) {
+      const exhausted = row.attempts + 1 >= MAX_VERIFICATION_ATTEMPTS
+      await sql(
+        `update email_verifications
+            set attempts = attempts + 1,
+                used_at = case when attempts + 1 >= $2 then now() else used_at end
+          where id = $1`,
+        [row.id, MAX_VERIFICATION_ATTEMPTS],
+      )
+      return {
+        ok: false,
+        error: exhausted
+          ? "Too many failed attempts. Request a new code."
+          : "That code is invalid or has expired. Request a new one.",
+      }
+    }
+
+    await sql(`update email_verifications set used_at = now() where user_id = $1 and used_at is null`, [row.user_id])
+    await sql(
+      `update users set email_verified_at = coalesce(email_verified_at, now()), updated_at = now() where id = $1`,
+      [row.user_id],
+    )
+    await sql(
+      `insert into audit_log (actor_user_id, action, target, metadata) values ($1, 'auth.email.verified', $1, '{}'::jsonb)`,
+      [row.user_id],
+    )
     return { ok: true, userId: row.user_id }
   })
 }

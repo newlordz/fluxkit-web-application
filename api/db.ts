@@ -6,6 +6,7 @@ import gateways from "../server/db/gateways.ts"
 import insights from "../server/db/insights.ts"
 import status from "../server/db/status.ts"
 import transactions from "../server/db/transactions.ts"
+import usage from "../server/db/usage.ts"
 import users from "../server/db/users.ts"
 
 type DbHandler = (req: ApiRequest, res: ServerResponse) => Promise<unknown>
@@ -20,6 +21,7 @@ const HANDLERS: Record<string, DbHandler> = {
   insights,
   status,
   transactions,
+  usage,
   users,
 }
 

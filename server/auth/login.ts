@@ -17,6 +17,13 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     }
 
     const result = await authenticatePassword(email, password)
+    if (result.status === "password_reset_required") {
+      return json(res, 403, {
+        ok: false,
+        code: "password_reset_required",
+        error: "This account needs a password reset before it can sign in. Use Forgot password to continue.",
+      })
+    }
     if (result.status === "locked" || result.status === "invalid") {
       return json(res, 401, { ok: false, error: "Invalid email or password" })
     }
@@ -35,6 +42,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         subscriptionTier: result.user.subscription_tier,
         proStatus: result.user.pro_status,
         unlockedTools: result.user.unlocked_tools,
+        emailVerified: result.user.email_verified === true,
       },
     })
   } catch (err) {

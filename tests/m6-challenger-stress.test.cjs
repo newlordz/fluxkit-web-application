@@ -74,7 +74,17 @@ function loadServices() {
   const mod = { exports: {} }
   compiledWrapper(
     mod.exports,
-    (id) => (id === "./jobTypes" ? {} : require(id)),
+    (id) =>
+      id === "./documentDb"
+        ? {
+            getDocumentScope: () => "guest",
+            getDocumentStorageKey: (documentId) => `guest:${documentId}`,
+            isDatabaseSupported: () => false,
+            removeLegacyDocumentSessionCache: () => {},
+          }
+        : id === "./jobTypes"
+          ? {}
+          : require(id),
     mod,
     filePath,
     path.dirname(filePath),

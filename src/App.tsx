@@ -83,12 +83,14 @@ import {
   signOut,
   onAuthStateChanged,
   reconcileSessionWithServer,
+  resendVerificationEmail,
   setBackupPassword,
+  verifyEmail,
   type UserAccount,
 } from "./authService"
 
 import {
-  canUserAccessTool,
+  canUseToolNow,
   isToolPro,
   getFormattedToolPrice,
   syncToolTiersFromDatabase,
@@ -483,6 +485,13 @@ export default function App() {
     text: string
   } | null>(null)
 
+  const [verificationCode, setVerificationCode] = useState("")
+  const [verificationBusy, setVerificationBusy] = useState(false)
+  const [verificationMessage, setVerificationMessage] = useState<{
+    type: "success" | "error"
+    text: string
+  } | null>(null)
+
   // The avatar letter is visible text, so speech-input users need it in the
   // accessible name as well (WCAG 2.5.3).
   const avatarInitial = currentUser
@@ -696,6 +705,10 @@ export default function App() {
     })
 
     const trapFocus = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setMobile(false)
+        return
+      }
       if (event.key !== "Tab") return
       const controls = getControls()
       const first = controls[0]
@@ -776,51 +789,6 @@ export default function App() {
   useEffect(() => {
     persist("masterfilepro-sidebar", String(collapsed))
   }, [collapsed])
-
-  useEffect(() => {
-    if (!mobile) return
-
-    const previousFocus = document.activeElement as HTMLElement | null
-
-    const sidebar = document.querySelector<HTMLElement>(".sidebar")
-
-    const focusable = () =>
-      Array.from(
-        sidebar?.querySelectorAll<HTMLElement>(
-          "button:not(:disabled), a[href]",
-        ) || [],
-      ).filter((element) => element.getClientRects().length > 0)
-
-    focusable()[0]?.focus()
-
-    const trap = (event: KeyboardEvent) => {
-      if (event.key !== "Tab") return
-
-      const items = focusable()
-
-      const first = items[0]
-
-      const last = items[items.length - 1]
-
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault()
-
-        last?.focus()
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault()
-
-        first?.focus()
-      }
-    }
-
-    document.addEventListener("keydown", trap)
-
-    return () => {
-      document.removeEventListener("keydown", trap)
-
-      previousFocus?.focus()
-    }
-  }, [mobile])
 
   useEffect(() => {
     const close = (event: PointerEvent) => {
@@ -992,10 +960,10 @@ export default function App() {
   const selected = tools.find((t) => t.id === pageRoute)
 
   const isPaywallActive =
-    (page === "audio-text" && !canUserAccessTool("audio-text", currentUser)) ||
+    (page === "audio-text" && !canUseToolNow("audio-text", currentUser)) ||
     (page === "visitor-pass" &&
-      !canUserAccessTool("visitor-pass", currentUser)) ||
-    Boolean(selected?.available && !canUserAccessTool(selected.id, currentUser))
+      !canUseToolNow("visitor-pass", currentUser)) ||
+    Boolean(selected?.available && !canUseToolNow(selected.id, currentUser))
 
   const heading =
     navItems.find((n) => n.id === page)?.name ||
@@ -1477,7 +1445,12 @@ export default function App() {
               aria-label="Open navigation"
               aria-expanded={mobile}
               aria-controls="workspace-sidebar"
-              onClick={() => setMobile(true)}
+              onClick={() => {
+                setMenu(false)
+                setNotifications(false)
+                setAccentMenu(false)
+                setMobile(true)
+              }}
             >
               <Menu size={20} />
             </button>
@@ -1513,6 +1486,7 @@ export default function App() {
             {isAdmin && (
               <button
                 type="button"
+                className="top-admin-shortcut"
                 onClick={() => navigate("admin")}
                 style={{
                   display: "inline-flex",
@@ -1538,6 +1512,7 @@ export default function App() {
                   cursor: "pointer",
                 }}
                 title="Open Admin Dashboard"
+                aria-label="Open Admin Dashboard"
               >
                 <ShieldCheck size={14} />
                 <span>Admin Console</span>
@@ -1744,6 +1719,17 @@ export default function App() {
                     >
                       <GoogleIcon size={14} />
                       <span>Sign in with Google</span>
+                    </button>
+                  )}
+                  {currentUser && currentUser.emailVerified === false && (
+                    <button
+                      onClick={() => {
+                        setMenu(false)
+
+                        navigate("settings")
+                      }}
+                    >
+                      Verify your email <ShieldCheck size={14} />
                     </button>
                   )}
                   <div className="popover-divider" />
@@ -2067,8 +2053,123 @@ export default function App() {
                     </div>
                     <div className="settings-account-row">
                       <span>Status</span>
-                      <span className="live-badge">Verified & Active</span>
+                      {currentUser.emailVerified === false ? (
+                        <span
+                          className="live-badge"
+                          style={{ background: "rgba(245, 158, 11, 0.16)", color: "#b45309" }}
+                        >
+                          Email not verified
+                        </span>
+                      ) : (
+                        <span className="live-badge">Verified & Active</span>
+                      )}
                     </div>
+                    {currentUser.emailVerified === false && (
+                      <div className="settings-backup-access">
+                        <div className="settings-backup-heading">
+                          <div>
+                            <h4>
+                              <ShieldCheck size={14} /> Confirm your email
+                            </h4>
+                            <p id="email-verification-description">
+                              Cloud tools stay locked until you confirm{" "}
+                              {currentUser.email} with the 6-digit code we
+                              emailed. Built-in tools keep working.
+                            </p>
+                          </div>
+                        </div>
+                        {verificationMessage && (
+                          <div
+                            className={`settings-backup-message ${verificationMessage.type}`}
+                            role={verificationMessage.type === "error" ? "alert" : "status"}
+                          >
+                            {verificationMessage.type === "success" && <CheckCircle2 size={14} />}
+                            {verificationMessage.type === "error" && <AlertCircle size={14} />}
+                            {verificationMessage.text}
+                          </div>
+                        )}
+                        <form
+                          className="settings-backup-form"
+                          aria-describedby="email-verification-description"
+                          onSubmit={async (event) => {
+                            event.preventDefault()
+                            setVerificationMessage(null)
+                            if (!verificationCode.trim().match(/^\d{6}$/)) {
+                              setVerificationMessage({ type: "error", text: "Enter the 6-digit code from the email." })
+                              return
+                            }
+                            setVerificationBusy(true)
+                            try {
+                              const result = await verifyEmail(currentUser.email, verificationCode)
+                              if (!result.ok) throw new Error(result.error || "That code did not work.")
+                              setVerificationCode("")
+                              setVerificationMessage({
+                                type: "success",
+                                text: result.message || "Email verified.",
+                              })
+                              await reconcileSessionWithServer()
+                              setCurrentUser(getCurrentUser())
+                              notify("Email verified. Cloud processing is now available.", "success")
+                            } catch (error: any) {
+                              setVerificationMessage({
+                                type: "error",
+                                text: error?.message || "Could not verify that code.",
+                              })
+                            } finally {
+                              setVerificationBusy(false)
+                            }
+                          }}
+                        >
+                          <div className="settings-backup-field">
+                            <label htmlFor="email-verification-code">Verification code</label>
+                            <input
+                              id="email-verification-code"
+                              inputMode="numeric"
+                              autoComplete="one-time-code"
+                              maxLength={6}
+                              value={verificationCode}
+                              onChange={(event) => setVerificationCode(event.target.value.replace(/\D/g, ""))}
+                              placeholder="6-digit code"
+                            />
+                          </div>
+                          <div className="settings-backup-actions">
+                            <button
+                              type="button"
+                              className="secondary"
+                              disabled={verificationBusy}
+                              onClick={async () => {
+                                setVerificationMessage(null)
+                                setVerificationBusy(true)
+                                try {
+                                  const result = await resendVerificationEmail()
+                                  if (!result.ok) throw new Error(result.error || "Could not resend the code.")
+                                  setVerificationMessage({
+                                    type: "success",
+                                    text: result.message || "Verification code sent.",
+                                  })
+                                } catch (error: any) {
+                                  setVerificationMessage({
+                                    type: "error",
+                                    text: error?.message || "Could not resend the code.",
+                                  })
+                                } finally {
+                                  setVerificationBusy(false)
+                                }
+                              }}
+                            >
+                              Resend code
+                            </button>
+                            <button
+                              type="submit"
+                              className="primary"
+                              disabled={verificationBusy || verificationCode.length !== 6}
+                            >
+                              {verificationBusy ? "Checking…" : "Verify email"}
+                            </button>
+                          </div>
+                        </form>
+                      </div>
+                    )}
                     <button
                       type="button"
                       className="settings-signout-btn"
@@ -2401,8 +2502,6 @@ export default function App() {
                               currentPassword: adminCurrentPassword,
 
                               newPassword: adminNewPassword || undefined,
-
-                              overrideAuthCheck: isAdmin,
                             })
 
                             setAdminSaveMessage({
@@ -2999,7 +3098,7 @@ export default function App() {
             </div>
           ) : pageRoute === "transfer" ? (
             <Suspense fallback={<RouteLoading />}>
-              {!canUserAccessTool("transfer", currentUser) ? (
+              {!canUseToolNow("transfer", currentUser) ? (
                 <ProActivationModal
                   tool={tools.find((t) => t.id === "transfer")!}
                   currentUser={currentUser}
@@ -3019,7 +3118,7 @@ export default function App() {
             </Suspense>
           ) : page === "audio-text" ? (
             <Suspense fallback={<RouteLoading />}>
-              {!canUserAccessTool("audio-text", currentUser) ? (
+              {!canUseToolNow("audio-text", currentUser) ? (
                 <ProActivationModal
                   tool={tools.find((t) => t.id === "audio-text")!}
                   currentUser={currentUser}
@@ -3053,7 +3152,7 @@ export default function App() {
             </Suspense>
           ) : page === "visitor-pass" ? (
             <Suspense fallback={<RouteLoading />}>
-              {!canUserAccessTool("visitor-pass", currentUser) ? (
+              {!canUseToolNow("visitor-pass", currentUser) ? (
                 <ProActivationModal
                   tool={tools.find((t) => t.id === "visitor-pass")!}
                   currentUser={currentUser}
@@ -3086,7 +3185,7 @@ export default function App() {
             </Suspense>
           ) : selected?.available ? (
             <Suspense fallback={<RouteLoading />}>
-              {!canUserAccessTool(selected.id, currentUser) ? (
+              {!canUseToolNow(selected.id, currentUser) ? (
                 <ProActivationModal
                   tool={selected}
                   currentUser={currentUser}
@@ -3119,7 +3218,7 @@ export default function App() {
                 />
               ) : (
                 <ToolPage
-                  key={`${page}-${stagingToken}`}
+                  key={`${page}-${stagingToken}-${currentUser?.id || "guest"}`}
                   tool={selected}
                   initialFiles={stagedFiles}
                   navigate={navigate}

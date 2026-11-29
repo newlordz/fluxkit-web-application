@@ -1,4 +1,4 @@
-import { tools } from "./config"
+import { tools } from "./config.ts"
 
 export const SITE_URL = "https://masterfilepro.com"
 export const SITE_NAME = "MasterfilePro"

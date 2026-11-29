@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http"
 import { cors, json, queryAuthoritative, readBody } from "../_lib/db.ts"
 import { createResetCode } from "../_lib/auth.ts"
+import { isDisposableEmailAddress } from "../_lib/emailPolicy.ts"
 import { passwordRecoveryConfigured, sendPasswordResetEmail } from "../_lib/mail.ts"
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
@@ -16,12 +17,17 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       return json(res, 400, { ok: false, error: "Please enter a valid email address." })
     }
 
+    const sentMessage = "If that address is registered, a reset code has been sent by email."
+
+    // Same neutral answer, but no message is sent or quota spent on an inbox
+    // that was meant to be discarded.
+    if (isDisposableEmailAddress(email)) return json(res, 200, { ok: true, message: sentMessage })
+
     if (!passwordRecoveryConfigured()) {
       return json(res, 503, { ok: false, error: "Password recovery email is not configured. Please contact support." })
     }
 
     const [account] = await queryAuthoritative<{ id: string }>(`select id from users where email = $1`, [email])
-    const sentMessage = "If that address is registered, a reset code has been sent by email."
 
     if (!account) return json(res, 200, { ok: true, message: sentMessage })
 

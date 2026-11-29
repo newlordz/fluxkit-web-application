@@ -1,5 +1,9 @@
 import { cors } from "../server/_lib/db.ts"
-import { getProviderSecret, recordApiCall } from "../server/_lib/providers.ts"
+import {
+  completeApiCall,
+  getProviderSecretByKeyId,
+  reserveApiCall,
+} from "../server/_lib/providers.ts"
 import { readPaidBody, requirePaidAccess } from "../server/_lib/gateway.ts"
 
 export default async function handler(req: any, res: any) {
@@ -37,19 +41,39 @@ export default async function handler(req: any, res: any) {
   const actor = await requirePaidAccess(req, res, "ocrspace", "ocr")
   if (!actor) return
 
+  let usageId: string | null = null
+  let succeeded = false
   try {
     const body = await readPaidBody(req, res)
     if (!body) return
 
     const base64Image = body.base64Image
     const language = body.language || "eng"
-    const apiKey = await getProviderSecret("ocrspace", "apiKey", ["OCRSPACE_API_KEY"])
 
     if (!base64Image) {
       res.status?.(400)?.json?.({ error: "base64Image is required" }) ||
         res.end?.(JSON.stringify({ error: "base64Image is required" }))
       return
     }
+
+    const reservation = await reserveApiCall("ocrspace", "ocr", actor.id, {})
+    if (!reservation.ok) {
+      const quotaExhausted = reservation.reason === "quota_exhausted"
+      res.status?.(quotaExhausted ? 429 : 503)?.json?.({
+        error: quotaExhausted
+          ? "This month's cloud processing quota is used up."
+          : "Cloud processing is temporarily unavailable.",
+        code: quotaExhausted ? "quota_exhausted" : "provider_unavailable",
+      }) || res.end?.(JSON.stringify({ error: "Cloud processing is temporarily unavailable." }))
+      return
+    }
+    usageId = reservation.usageId
+    const apiKey = await getProviderSecretByKeyId(
+      "ocrspace",
+      "apiKey",
+      reservation.providerKeyId,
+      ["OCRSPACE_API_KEY"],
+    )
 
     const formData = new FormData()
     formData.append("apikey", apiKey)
@@ -74,7 +98,8 @@ export default async function handler(req: any, res: any) {
     const parsedText =
       ocrData.ParsedResults?.map((r: any) => r.ParsedText).join("\n") || ""
 
-    await recordApiCall("ocrspace", "ocr", actor.id, "success")
+    succeeded = true
+    await completeApiCall(usageId, "success")
 
     const payload = {
       ok: true,
@@ -89,5 +114,7 @@ export default async function handler(req: any, res: any) {
   } catch (err: any) {
     res.status?.(500)?.json?.({ error: err.message }) ||
       res.end?.(JSON.stringify({ error: err.message }))
+  } finally {
+    if (usageId && !succeeded) await completeApiCall(usageId, "error")
   }
 }

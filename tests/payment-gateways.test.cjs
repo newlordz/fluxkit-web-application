@@ -26,7 +26,7 @@ function createHarness(fetchImpl) {
   function load(name) {
     const full = path.resolve("src", name)
     if (cache.has(full)) return cache.get(full)
-    const filename = fs.existsSync(full + ".tsx") ? full + ".tsx" : full + ".ts"
+    const filename = fs.existsSync(full) ? full : fs.existsSync(full + ".tsx") ? full + ".tsx" : full + ".ts"
     const exports = {}
     cache.set(full, exports)
     const code = ts.transpileModule(fs.readFileSync(filename, "utf8"), {
@@ -193,4 +193,47 @@ test("Gateways: testGatewayConnection sends admin Authorization header to /api/p
   const verifyCall = calls.find((c) => c.url === "/api/paystack/verify-keys")
   assert.ok(verifyCall, "expected /api/paystack/verify-keys to be called")
   assert.equal(verifyCall.init.headers.Authorization, "Bearer admin-token-123")
+})
+
+test("Gateways: saveGateway posts only the edited gateway so stale copies cannot wipe other keys", async () => {
+  const calls = []
+  const mockFetch = async (url, init = {}) => {
+    calls.push({ url, init })
+    return { ok: true, json: async () => ({ ok: true }) }
+  }
+
+  const harness = createHarness(mockFetch)
+  const svc = harness.load("paymentIntegrationService")
+
+  svc.saveGateway({ ...svc.getGateway("stripe"), publicKey: "pk_test_abc", secretKey: "sk_test_abc" })
+
+  const post = calls.find((c) => c.url === "/api/db/gateways" && c.init.method === "POST")
+  assert.ok(post, "expected a POST to /api/db/gateways")
+  const body = JSON.parse(post.init.body)
+  assert.equal(body.gateways.length, 1)
+  assert.equal(body.gateways[0].id, "stripe")
+})
+
+test("Gateways: typed secret is cached as a mask only, and the saved mask survives reloads", () => {
+  const harness = createHarness()
+  const svc = harness.load("paymentIntegrationService")
+
+  svc.saveGateway({ ...svc.getGateway("paystack"), publicKey: "pk_test_abc", secretKey: "sk_test_plaintext_value" })
+
+  const cached = JSON.parse(harness.store["masterfilepro-payment-gateways"])
+  const paystack = cached.find((g) => g.id === "paystack")
+  assert.ok(!paystack.secretKey.includes("plaintext"), "plaintext secret must never be cached in localStorage")
+  assert.ok(paystack.secretKey.includes("•"))
+
+  // A server-provided mask such as "sk_test_••••••••abcd" must round-trip unchanged,
+  // because the server reads it back as "unchanged".
+  const serverMask = "sk_test_••••••••abcd"
+  const serverData = [{ ...svc.getGateway("stripe"), secretKey: serverMask, hasSecretKey: true }]
+  harness.store["masterfilepro-payment-gateways"] = JSON.stringify(
+    svc.getAllGateways().map((g) => (g.id === "stripe" ? serverData[0] : g)),
+  )
+
+  const reloaded = svc.getGateway("stripe")
+  assert.equal(reloaded.secretKey, serverMask)
+  assert.equal(reloaded.hasSecretKey, true)
 })

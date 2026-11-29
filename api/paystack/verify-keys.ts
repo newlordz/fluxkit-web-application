@@ -12,6 +12,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
   const actor = await requireAdmin(req)
   if (!actor) return json(res, 401, { ok: false, message: "Administrator sign-in required" })
+  if (actor.role !== "admin") {
+    return json(res, 403, { ok: false, message: "Root administrator access is required to change payment credentials." })
+  }
 
   try {
     const body = await readBody(req)

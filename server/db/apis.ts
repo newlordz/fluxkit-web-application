@@ -69,8 +69,11 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       // Writes previously accepted any caller's payload; they need a real session now.
       const actor = await requireAdmin(req)
       if (!actor) return json(res, 401, { ok: false, error: "Administrator sign-in required" })
+      if (actor.role !== "admin") {
+        return json(res, 403, { ok: false, error: "Root administrator access is required to change provider credentials." })
+      }
 
-      const body = await readBody(req)
+      const body = await readBody(req, 1024 * 1024)
       const incoming = Array.isArray(body?.apis) ? body.apis : null
 
       if (!incoming) {

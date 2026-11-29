@@ -43,6 +43,7 @@ import {
   UserCheck,
   Filter,
   Receipt,
+  BarChart3,
 } from "lucide-react"
 import {
   getCloudApis,
@@ -121,6 +122,7 @@ export type AdminTab =
   | "integrations"
   | "transactions"
   | "apis"
+  | "spend"
   | "insights"
   | "settings"
 
@@ -131,6 +133,7 @@ export const VALID_ADMIN_TABS: AdminTab[] = [
   "integrations",
   "transactions",
   "apis",
+  "spend",
   "insights",
   "settings",
 ]
@@ -727,6 +730,62 @@ export default function AdminPanel({
   useEffect(() => {
     if (activeTab === "insights") {
       void loadInsights()
+    }
+  }, [activeTab])
+
+  // Monthly provider spend: the same api_usage ledger the quota gate reads.
+  const [spendData, setSpendData] = useState<{
+    monthStart: string
+    daysElapsed: number
+    daysInMonth: number
+    providers: {
+      id: string
+      name: string
+      provider: string
+      enabled: boolean
+      monthlyQuota: number
+      quota: number | null
+      usedThisMonth: number
+      anonymousThisMonth: number
+      remaining: number | null
+      percentUsed: number | null
+      exhausted: boolean
+      projectedCalls: number
+      byTool: { tool: string; calls: number; anonymous: number; failed: number }[]
+      history: { month: string; calls: number }[]
+    }[]
+    totals: {
+      calls: number
+      anonymous: number
+      remaining: number
+      nearQuota: number
+      exhausted: number
+    }
+  } | null>(null)
+  const [spendLoading, setSpendLoading] = useState(false)
+  const [spendError, setSpendError] = useState("")
+
+  const loadSpend = async () => {
+    setSpendLoading(true)
+    setSpendError("")
+    try {
+      const res = await fetch("/api/db/usage", { headers: authHeaders() })
+      const data = await res.json().catch(() => null)
+      if (res.ok && data?.ok) {
+        setSpendData(data)
+      } else {
+        setSpendError(data?.error || "Could not load provider usage.")
+      }
+    } catch {
+      setSpendError("Could not reach the usage ledger.")
+    } finally {
+      setSpendLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (activeTab === "spend") {
+      void loadSpend()
     }
   }, [activeTab])
 
@@ -1357,7 +1416,24 @@ export default function AdminPanel({
     const gw = gateways.find((g) => g.id === id)
     if (!gw) return
     const updated = { ...gw, [field]: value }
-    saveGateway(updated)
+    // Answer from the typed value, not from storage: the cache only holds a mask,
+    // and re-reading it after every keystroke replaced what was being typed.
+    setGateways((prev) => prev.map((g) => (g.id === id ? updated : g)))
+    // Text fields are written on blur: a save fired per keystroke races itself and
+    // can persist a partial key.
+    const textFields: (keyof PaymentGatewayConfig)[] = [
+      "publicKey",
+      "secretKey",
+      "webhookSecret",
+      "endpointUrl",
+    ]
+    if (!textFields.includes(field)) saveGateway(updated)
+  }
+
+  const handleCommitGatewayField = (id: PaymentProvider) => {
+    const gw = gateways.find((g) => g.id === id)
+    if (!gw) return
+    saveGateway(gw)
     setGateways(getAllGateways())
   }
 
@@ -1665,6 +1741,18 @@ export default function AdminPanel({
               <Cpu size={16} className="admin-nav-icon" />
               <span className="admin-nav-label">PDF & Cloud APIs</span>
               <span className="admin-nav-badge subtle">Priorities</span>
+            </button>
+
+            <button
+              type="button"
+              className={`admin-nav-tab ${
+                activeTab === "spend" ? "active" : ""
+              }`}
+              onClick={() => setActiveTab("spend")}
+              title="Monthly Provider Spend"
+            >
+              <BarChart3 size={16} className="admin-nav-icon" />
+              <span className="admin-nav-label">Cloud Spend</span>
             </button>
 
             <button
@@ -5502,6 +5590,13 @@ export default function AdminPanel({
               const isPrimary = activeGatewayId === gw.id
               const isTesting = testingGatewayId === gw.id
               const showSecret = !!showSecretKey[gw.id]
+              const showWebhook = !!showSecretKey[`${gw.id}:webhook`]
+              const storedSecretMask = gw.secretKey.includes("•")
+                ? gw.secretKey
+                : ""
+              const storedWebhookMask = (gw.webhookSecret || "").includes("•")
+                ? gw.webhookSecret || ""
+                : ""
 
               return (
                 <div
@@ -5699,6 +5794,7 @@ export default function AdminPanel({
                                 e.target.value,
                               )
                             }
+                            onBlur={() => handleCommitGatewayField(gw.id)}
                             placeholder="https://api.yourdomain.com/v1/payments"
                             style={{
                               width: "100%",
@@ -5741,6 +5837,7 @@ export default function AdminPanel({
                               e.target.value,
                             )
                           }
+                          onBlur={() => handleCommitGatewayField(gw.id)}
                           placeholder={
                             gw.id === "paystack"
                               ? "pk_test_... or pk_live_..."
@@ -5807,7 +5904,7 @@ export default function AdminPanel({
                         <input
                           aria-label="Secret Key"
                           type={showSecret ? "text" : "password"}
-                          value={gw.secretKey}
+                          value={storedSecretMask ? "" : gw.secretKey}
                           onChange={(e) =>
                             handleUpdateGatewayField(
                               gw.id,
@@ -5815,10 +5912,13 @@ export default function AdminPanel({
                               e.target.value,
                             )
                           }
+                          onBlur={() => handleCommitGatewayField(gw.id)}
                           placeholder={
-                            gw.id === "paystack"
-                              ? "sk_test_... or sk_live_..."
-                              : "sk_..."
+                            gw.hasSecretKey
+                              ? `Saved: ${storedSecretMask || "••••••••"} — type a new key to replace`
+                              : gw.id === "paystack"
+                                ? "sk_test_... or sk_live_..."
+                                : "sk_..."
                           }
                           style={{
                             width: "100%",
@@ -5841,21 +5941,56 @@ export default function AdminPanel({
                         }}
                       >
                         <div>
-                          <label
+                          <div
                             style={{
-                              fontSize: "11px",
-                              fontWeight: 600,
-                              color: "var(--muted)",
-                              display: "block",
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
                               marginBottom: "4px",
                             }}
                           >
-                            Webhook Secret
-                          </label>
+                            <label
+                              style={{
+                                fontSize: "11px",
+                                fontWeight: 600,
+                                color: "var(--muted)",
+                              }}
+                            >
+                              Webhook Secret
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setShowSecretKey((prev) => ({
+                                  ...prev,
+                                  [`${gw.id}:webhook`]: !prev[
+                                    `${gw.id}:webhook`
+                                  ],
+                                }))
+                              }
+                              style={{
+                                fontSize: "11px",
+                                background: "transparent",
+                                border: "none",
+                                color: "var(--muted)",
+                                cursor: "pointer",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: "4px",
+                              }}
+                            >
+                              {showWebhook ? (
+                                <EyeOff size={12} />
+                              ) : (
+                                <Eye size={12} />
+                              )}
+                              {showWebhook ? "Hide" : "Show"}
+                            </button>
+                          </div>
                           <input
                             aria-label="Webhook Secret"
-                            type="text"
-                            value={gw.webhookSecret || ""}
+                            type={showWebhook ? "text" : "password"}
+                            value={storedWebhookMask ? "" : gw.webhookSecret || ""}
                             onChange={(e) =>
                               handleUpdateGatewayField(
                                 gw.id,
@@ -5863,7 +5998,12 @@ export default function AdminPanel({
                                 e.target.value,
                               )
                             }
-                            placeholder="whsec_..."
+                            onBlur={() => handleCommitGatewayField(gw.id)}
+                            placeholder={
+                              gw.hasWebhookSecret
+                                ? `Saved: ${storedWebhookMask || "••••••••"} — type a new secret to replace`
+                                : "whsec_..."
+                            }
                             style={{
                               width: "100%",
                               padding: "8px 10px",
@@ -8143,6 +8283,555 @@ export default function AdminPanel({
         </div>
       )}
 
+      {activeTab === "spend" && (
+        <div
+          className="page-enter"
+          style={{ display: "flex", flexDirection: "column", gap: "24px" }}
+        >
+          <div
+            className="admin-card"
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: "12px",
+            }}
+          >
+            <div>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "10px",
+                  fontSize: "17px",
+                  fontWeight: 600,
+                  marginBottom: "4px",
+                }}
+              >
+                <BarChart3 size={22} color="#00C9B7" />
+                <span>Monthly Provider Spend</span>
+              </div>
+              <p
+                style={{
+                  fontSize: "13px",
+                  color: "var(--muted)",
+                  margin: 0,
+                  maxWidth: "720px",
+                  lineHeight: 1.5,
+                }}
+              >
+                Calls recorded in the api_usage ledger this calendar month,
+                measured against the quota that pauses a provider once it is
+                spent. Anonymous calls are conversions made before signing in.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadSpend()}
+              disabled={spendLoading}
+              style={{
+                fontSize: "12px",
+                padding: "8px 14px",
+                borderRadius: "8px",
+                background: "rgba(255,255,255,0.06)",
+                border: "1px solid var(--border)",
+                color: "var(--text)",
+                cursor: spendLoading ? "wait" : "pointer",
+                fontWeight: 500,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "6px",
+              }}
+            >
+              <RefreshCw size={14} className={spendLoading ? "spin" : ""} />
+              {spendLoading ? "Refreshing..." : "Refresh"}
+            </button>
+          </div>
+
+          {spendError && (
+            <div
+              className="admin-card"
+              role="alert"
+              style={{
+                borderColor: "rgba(239, 68, 68, 0.45)",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: "12px",
+                flexWrap: "wrap",
+              }}
+            >
+              <span style={{ fontSize: "13px", color: "#ef4444" }}>
+                {spendError}
+              </span>
+              <button
+                type="button"
+                onClick={() => void loadSpend()}
+                style={{
+                  fontSize: "12px",
+                  padding: "6px 12px",
+                  borderRadius: "6px",
+                  background: "var(--accent)",
+                  color: "var(--accent-ink)",
+                  border: "none",
+                  cursor: "pointer",
+                  fontWeight: 600,
+                }}
+              >
+                Try again
+              </button>
+            </div>
+          )}
+
+          {!spendData && spendLoading && (
+            <div
+              className="admin-card"
+              aria-live="polite"
+              style={{ fontSize: "13px", color: "var(--muted)" }}
+            >
+              Loading provider usage…
+            </div>
+          )}
+
+          {!spendData && !spendLoading && !spendError && (
+            <div
+              className="admin-card"
+              style={{ fontSize: "13px", color: "var(--muted)" }}
+            >
+              No usage recorded yet. This month's ledger is empty, or the
+              database is not connected.
+            </div>
+          )}
+
+          {spendData &&
+            (() => {
+              const { totals } = spendData
+              const nf = (n: number) => n.toLocaleString()
+              const statCard = (
+                label: string,
+                value: string,
+                hint: string,
+                tone?: string,
+              ) => (
+                <div
+                  key={label}
+                  style={{
+                    background: "var(--bg)",
+                    border: "1px solid var(--border)",
+                    borderRadius: "10px",
+                    padding: "16px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "4px",
+                  }}
+                >
+                  <span
+                    style={{
+                      fontSize: "11px",
+                      fontWeight: 600,
+                      letterSpacing: "0.04em",
+                      textTransform: "uppercase",
+                      color: "var(--muted)",
+                    }}
+                  >
+                    {label}
+                  </span>
+                  <strong
+                    style={{
+                      fontSize: "22px",
+                      fontWeight: 700,
+                      color: tone || "var(--text)",
+                    }}
+                  >
+                    {value}
+                  </strong>
+                  <span style={{ fontSize: "12px", color: "var(--muted)" }}>
+                    {hint}
+                  </span>
+                </div>
+              )
+
+              return (
+                <>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+                      gap: "16px",
+                    }}
+                  >
+                    {statCard(
+                      "Calls this month",
+                      nf(totals.calls),
+                      `Since ${spendData.monthStart} · day ${spendData.daysElapsed} of ${spendData.daysInMonth}`,
+                    )}
+                    {statCard(
+                      "Signed-out calls",
+                      nf(totals.anonymous),
+                      "Conversions before sign-in",
+                      totals.anonymous > 0 ? "#f59e0b" : undefined,
+                    )}
+                    {statCard(
+                      "Near quota",
+                      nf(totals.nearQuota),
+                      totals.exhausted > 0
+                        ? `${totals.exhausted} provider${totals.exhausted === 1 ? "" : "s"} exhausted`
+                        : "Providers at 70% or more",
+                      totals.nearQuota > 0 ? "#f59e0b" : undefined,
+                    )}
+                    {statCard(
+                      "Calls left",
+                      nf(totals.remaining),
+                      "Across providers with a quota",
+                    )}
+                  </div>
+
+                  {spendData.providers.length === 0 ? (
+                    <div
+                      className="admin-card"
+                      style={{ fontSize: "13px", color: "var(--muted)" }}
+                    >
+                      No providers are registered in api_keys yet.
+                    </div>
+                  ) : (
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns:
+                          "repeat(auto-fit, minmax(340px, 1fr))",
+                        gap: "16px",
+                        alignItems: "start",
+                      }}
+                    >
+                      {spendData.providers.map((p) => {
+                        const atRisk =
+                          p.enabled &&
+                          p.percentUsed !== null &&
+                          p.percentUsed >= 70
+                        const pill = !p.enabled
+                          ? { label: "Paused", color: "#94a3b8", bg: "rgba(148,163,184,0.14)" }
+                          : p.exhausted
+                            ? { label: "Quota spent", color: "#ef4444", bg: "rgba(239,68,68,0.12)" }
+                            : atRisk
+                              ? { label: "Watch", color: "#f59e0b", bg: "rgba(245,158,11,0.14)" }
+                              : p.quota === null
+                                ? { label: "No quota", color: "#94a3b8", bg: "rgba(148,163,184,0.14)" }
+                                : { label: "Healthy", color: "#10b981", bg: "rgba(16,185,129,0.14)" }
+                        const barColor = p.exhausted
+                          ? "#ef4444"
+                          : atRisk
+                            ? "#f59e0b"
+                            : "#00C9B7"
+                        const maxHistory = Math.max(
+                          1,
+                          ...p.history.map((h) => h.calls),
+                        )
+                        const toolMax = Math.max(
+                          1,
+                          ...p.byTool.map((t) => t.calls),
+                        )
+
+                        return (
+                          <div
+                            key={p.provider}
+                            className="admin-card"
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: "14px",
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "flex-start",
+                                gap: "10px",
+                              }}
+                            >
+                              <div>
+                                <strong style={{ fontSize: "14px" }}>
+                                  {p.name}
+                                </strong>
+                                <div
+                                  style={{
+                                    fontSize: "11px",
+                                    color: "var(--muted)",
+                                    fontFamily: "monospace",
+                                  }}
+                                >
+                                  {p.provider}
+                                </div>
+                              </div>
+                              <span
+                                style={{
+                                  fontSize: "11px",
+                                  fontWeight: 600,
+                                  padding: "3px 9px",
+                                  borderRadius: "999px",
+                                  color: pill.color,
+                                  background: pill.bg,
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {pill.label}
+                              </span>
+                            </div>
+
+                            <div>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "baseline",
+                                  gap: "6px",
+                                }}
+                              >
+                                <span
+                                  style={{ fontSize: "26px", fontWeight: 700 }}
+                                >
+                                  {nf(p.usedThisMonth)}
+                                </span>
+                                <span
+                                  style={{
+                                    fontSize: "13px",
+                                    color: "var(--muted)",
+                                  }}
+                                >
+                                  {p.quota === null
+                                    ? "calls this month"
+                                    : `of ${nf(p.quota)} calls`}
+                                </span>
+                              </div>
+                              {p.quota !== null && (
+                                <div
+                                  role="progressbar"
+                                  aria-label={`${p.name} quota used`}
+                                  aria-valuemin={0}
+                                  aria-valuemax={100}
+                                  aria-valuenow={Math.min(
+                                    100,
+                                    p.percentUsed ?? 0,
+                                  )}
+                                  style={{
+                                    marginTop: "8px",
+                                    height: "7px",
+                                    borderRadius: "999px",
+                                    background: "var(--border)",
+                                    overflow: "hidden",
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      width: `${Math.min(100, p.percentUsed ?? 0)}%`,
+                                      height: "100%",
+                                      background: barColor,
+                                      borderRadius: "999px",
+                                    }}
+                                  />
+                                </div>
+                              )}
+                              <div
+                                style={{
+                                  marginTop: "8px",
+                                  fontSize: "12px",
+                                  color: "var(--muted)",
+                                  display: "flex",
+                                  flexWrap: "wrap",
+                                  gap: "4px 12px",
+                                }}
+                              >
+                                <span>
+                                  {p.percentUsed === null
+                                    ? "Quota gate open"
+                                    : `${p.percentUsed}% used`}
+                                </span>
+                                {p.remaining !== null && (
+                                  <span>{nf(p.remaining)} left</span>
+                                )}
+                                <span>
+                                  on pace for ~{nf(p.projectedCalls)}
+                                </span>
+                                {p.anonymousThisMonth > 0 && (
+                                  <span style={{ color: "#f59e0b" }}>
+                                    {nf(p.anonymousThisMonth)} signed-out
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div>
+                              <div
+                                style={{
+                                  fontSize: "11px",
+                                  fontWeight: 600,
+                                  letterSpacing: "0.04em",
+                                  textTransform: "uppercase",
+                                  color: "var(--muted)",
+                                  marginBottom: "6px",
+                                }}
+                              >
+                                Tools this month
+                              </div>
+                              {p.byTool.length === 0 ? (
+                                <span
+                                  style={{
+                                    fontSize: "12px",
+                                    color: "var(--muted)",
+                                  }}
+                                >
+                                  No calls recorded.
+                                </span>
+                              ) : (
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    flexDirection: "column",
+                                    gap: "6px",
+                                  }}
+                                >
+                                  {p.byTool.map((tool) => (
+                                    <div
+                                      key={`${p.provider}-${tool.tool}`}
+                                      style={{
+                                        display: "grid",
+                                        gridTemplateColumns:
+                                          "1fr minmax(60px, 120px) auto",
+                                        alignItems: "center",
+                                        gap: "8px",
+                                        fontSize: "12px",
+                                      }}
+                                    >
+                                      <span
+                                        style={{
+                                          fontFamily: "monospace",
+                                          overflow: "hidden",
+                                          textOverflow: "ellipsis",
+                                          whiteSpace: "nowrap",
+                                        }}
+                                        title={tool.tool}
+                                      >
+                                        {tool.tool}
+                                      </span>
+                                      <div
+                                        aria-hidden="true"
+                                        style={{
+                                          height: "5px",
+                                          borderRadius: "999px",
+                                          background: "var(--border)",
+                                          overflow: "hidden",
+                                        }}
+                                      >
+                                        <div
+                                          style={{
+                                            width: `${Math.round((tool.calls / toolMax) * 100)}%`,
+                                            height: "100%",
+                                            background: "#3b82f6",
+                                          }}
+                                        />
+                                      </div>
+                                      <span
+                                        style={{
+                                          textAlign: "right",
+                                          whiteSpace: "nowrap",
+                                        }}
+                                      >
+                                        {nf(tool.calls)}
+                                        {tool.anonymous > 0 && (
+                                          <span
+                                            style={{ color: "var(--muted)" }}
+                                          >
+                                            {" "}
+                                            ({nf(tool.anonymous)} anon)
+                                          </span>
+                                        )}
+                                        {tool.failed > 0 && (
+                                          <span
+                                            style={{ color: "#ef4444" }}
+                                          >
+                                            {" "}
+                                            · {nf(tool.failed)} failed
+                                          </span>
+                                        )}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+
+                            <div>
+                              <div
+                                style={{
+                                  fontSize: "11px",
+                                  fontWeight: 600,
+                                  letterSpacing: "0.04em",
+                                  textTransform: "uppercase",
+                                  color: "var(--muted)",
+                                  marginBottom: "6px",
+                                }}
+                              >
+                                Last 6 months
+                              </div>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "flex-end",
+                                  gap: "6px",
+                                  height: "42px",
+                                }}
+                              >
+                                {p.history.map((month, index) => (
+                                  <div
+                                    key={month.month}
+                                    title={`${month.month}: ${nf(month.calls)} calls`}
+                                    aria-label={`${month.month}: ${month.calls} calls`}
+                                    style={{
+                                      flex: 1,
+                                      height: `${Math.max(3, Math.round((month.calls / maxHistory) * 42))}px`,
+                                      borderRadius: "3px 3px 0 0",
+                                      background:
+                                        index === p.history.length - 1
+                                          ? "#00C9B7"
+                                          : "rgba(148, 163, 184, 0.35)",
+                                    }}
+                                  />
+                                ))}
+                              </div>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  gap: "6px",
+                                  marginTop: "4px",
+                                  fontSize: "10px",
+                                  color: "var(--muted)",
+                                }}
+                              >
+                                {p.history.map((month) => (
+                                  <span
+                                    key={month.month}
+                                    style={{
+                                      flex: 1,
+                                      textAlign: "center",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {month.month.slice(5)}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </>
+              )
+            })()}
+        </div>
+      )}
+
       {activeTab === "insights" && (
         <div
           className="page-enter"
@@ -9222,7 +9911,6 @@ export default function AdminPanel({
                     newEmail: adminEmailInput,
                     currentPassword: adminCurrentPassInput || undefined,
                     newPassword: adminPassInput || undefined,
-                    overrideAuthCheck: true,
                   })
 
                   setAdminConfig(getAdminConfig())
@@ -9561,7 +10249,11 @@ export default function AdminPanel({
                   )
                 ) {
                   try {
-                    await resetAdminToDefaults()
+                    const currentPassword = window.prompt(
+                      "Enter your current administrator password to authorize this reset.",
+                    )
+                    if (!currentPassword) return
+                    await resetAdminToDefaults(currentPassword)
                     setAdminConfig(getAdminConfig())
                     setAdminNameInput("Masterfilepro Administrator")
                     setAdminEmailInput("admin@masterfilepro.com")

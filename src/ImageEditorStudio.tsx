@@ -327,7 +327,7 @@ export default function ImageEditorStudio({ file, mode, onComplete }: ImageEdito
 
           <div className="mt-4 grid gap-3 sm:grid-cols-3">
             <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
-              <p className="text-xs font-semibold text-slate-500">SELECTED AREA</p>
+              <p className="text-xs font-semibold text-slate-500">SELECTED AREA (source)</p>
               <p className="mt-1 text-sm font-bold text-slate-950">
                 {Math.round(crop.width)} × {Math.round(crop.height)} px
               </p>

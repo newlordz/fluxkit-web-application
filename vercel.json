@@ -62,6 +62,14 @@
       "destination": "/api/auth?action=reset-confirm"
     },
     {
+      "source": "/api/auth/verify-email",
+      "destination": "/api/auth?action=verify-email"
+    },
+    {
+      "source": "/api/auth/resend-verification",
+      "destination": "/api/auth?action=resend-verification"
+    },
+    {
       "source": "/api/auth/session",
       "destination": "/api/auth?action=session"
     },
@@ -88,6 +96,10 @@
     {
       "source": "/api/db/transactions",
       "destination": "/api/db?action=transactions"
+    },
+    {
+      "source": "/api/db/usage",
+      "destination": "/api/db?action=usage"
     },
     {
       "source": "/api/db/users",

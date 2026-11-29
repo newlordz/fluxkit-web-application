@@ -35,6 +35,22 @@ if (typeof origUpdateInfoDict === "function") {
 }
 
 import QRCode from "qrcode"
+import {
+  dbClearAllDocuments,
+  dbDeleteDocument,
+  dbGetAllDocuments,
+  dbGetDocument,
+  dbGetStorageStats,
+  dbSaveDocument,
+  clearDocumentSessionCache,
+  removeLegacyDocumentSessionCache,
+  getDocumentScope,
+  getDocumentStorageKey,
+  isDatabaseInitialized,
+  isDatabaseSupported,
+  markDatabaseInitialized,
+  openDocumentDatabase,
+} from "./documentDb"
 
 async function getPdfEngine(): Promise<any> {
   try {
@@ -511,6 +527,9 @@ export interface WordToPDFOptions {
   font?: "helvetica" | "times" | "courier"
 
   title?: string
+
+  /** Previews use the in-page renderer so a thumbnail never spends a visitor's cloud allowance. */
+  localOnly?: boolean
 
   signal?: AbortSignal
 }
@@ -6786,7 +6805,7 @@ async function cloudWordConversion(
     const response = await fetchWithDeadline("/api/ilovepdf/officepdf", {
       method: "POST",
 
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...(await sessionHeaders()) },
 
       signal: options.signal,
 
@@ -6822,11 +6841,13 @@ async function cloudWordConversion(
         }
       }
     } else {
-      // A visitor who used up their own daily allowance has not exhausted the
-      // engine, so this 429 must not mark the provider dead for this browser.
+      // A signed-out visitor has not exhausted the engine, so a 401 must not mark
+      // the provider dead for this browser; the local engine handles the file. An
+      // unverified account is likewise a gate, not a provider fault.
       const refusal = await response.json().catch(() => null)
 
-      if (refusal?.code !== "daily_visitor_limit") {
+      const accountGate = refusal?.code === "daily_visitor_limit" || refusal?.code === "email_verification_required"
+      if (response.status !== 401 && !accountGate) {
         recordApiOutcome(iloveApi.id, {
           success: false,
 
@@ -6882,7 +6903,7 @@ export async function wordToPDF(
     bytes[2] === 0x11 &&
     bytes[3] === 0xe0
 
-  if (isZip || isLegacyDoc) {
+  if (!options.localOnly && (isZip || isLegacyDoc)) {
     const converted = await cloudWordConversion(bytes, name, baseName, options)
 
     if (converted) return converted
@@ -7654,7 +7675,7 @@ async function cloudDeckRescue(
         const response = await fetchWithDeadline("/api/ilovepdf/officepdf", {
           method: "POST",
 
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", ...(await sessionHeaders()) },
 
           signal: options?.signal,
 
@@ -7690,10 +7711,11 @@ async function cloudDeckRescue(
             }
           }
         } else {
-          // The daily allowance is per visitor, not a dead engine.
+          // A signed-out visitor has not exhausted the engine; the local engine handles it.
           const refusal = await response.json().catch(() => null)
 
-          if (refusal?.code !== "daily_visitor_limit") {
+          const accountGate = refusal?.code === "daily_visitor_limit" || refusal?.code === "email_verification_required"
+          if (response.status !== 401 && !accountGate) {
             recordApiOutcome(iloveApi.id, {
               success: false,
 
@@ -9797,8 +9819,16 @@ export function parseBatchQRInput(raw: string): Array<{ label: string; payload: 
   return items
 }
 
+export interface BatchQrStyle {
+  dark?: string
+  light?: string
+  errorCorrectionLevel?: "L" | "M" | "Q" | "H"
+  resolution?: number
+}
+
 export async function generateBatchQRs(
   rawOrItems: string | Array<{ label: string; payload: string }>,
+  style: BatchQrStyle = {},
 ): Promise<OutputResult> {
   const items =
     typeof rawOrItems === "string" ? parseBatchQRInput(rawOrItems) : rawOrItems
@@ -9810,6 +9840,13 @@ export async function generateBatchQRs(
     throw new Error("Maximum 200 QR codes per batch.")
   }
 
+  const renderOptions = {
+    width: style.resolution || 480,
+    margin: 2,
+    color: { dark: style.dark || "#17152c", light: style.light || "#ffffff" },
+    errorCorrectionLevel: style.errorCorrectionLevel || "M",
+  }
+
   const jszipMod = await import("jszip")
   const JSZip = (jszipMod.default || jszipMod) as any
   const zip = new JSZip()
@@ -9818,7 +9855,7 @@ export async function generateBatchQRs(
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i]
-    const dataUrl = await generateQR(item.payload)
+    const dataUrl = await QRCode.toDataURL(item.payload, renderOptions)
     const base64 = dataUrl.split(",")[1] || ""
     let safe =
       item.label
@@ -19130,9 +19167,43 @@ export interface SessionDocument {
   driveSyncedAt?: string
 }
 
+const SESSION_DOCS_PREFIX = "masterfilepro-session-docs:"
+const INITIALIZED_PREFIX = "masterfilepro_db_initialized:"
+const initializedDocumentScopes = new Set<string>()
 const inMemoryBlobCache = new Map<string, Blob>()
-
+let documentScope = typeof window === "undefined" ? "guest" : getDocumentScope()
 let inMemoryDocs: SessionDocument[] | null = null
+
+function sessionDocumentsKey(scope = getDocumentScope()): string {
+  return `${SESSION_DOCS_PREFIX}${scope}`
+}
+
+function ensureDocumentScope(): string {
+  const scope = getDocumentScope()
+  if (scope !== documentScope) {
+    documentScope = scope
+    inMemoryDocs = null
+    inMemoryBlobCache.clear()
+  }
+  removeLegacyDocumentSessionCache()
+  return scope
+}
+
+export function resetDocumentSession(): void {
+  documentScope = getDocumentScope()
+  inMemoryDocs = null
+  inMemoryBlobCache.clear()
+  clearDocumentSessionCache()
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("masterfilepro-auth-change", (event) => {
+    const detail = (event as CustomEvent<{ id?: string } | null>).detail
+    if (!detail || getDocumentScope() !== documentScope) {
+      resetDocumentSession()
+    }
+  })
+}
 
 export function detectDocumentCategory(
   filename: string,
@@ -19207,319 +19278,24 @@ export function formatByteSize(bytes: number): string {
 
 // ----------------------------------------------------------------------------
 
-const DB_NAME = "MasterfileproDocumentsDB"
-
-const DB_VERSION = 1
-
-const DOC_STORE = "documents"
-
-const META_STORE = "metadata"
-
-const INITIALIZED_KEY = "masterfilepro_db_initialized"
-
-export interface DatabaseStats {
-  count: number
-
-  totalBytes: number
-
-  formattedSize: string
+export {
+  clearDocumentSessionCache,
+  removeLegacyDocumentSessionCache,
+  getDocumentScope,
+  getDocumentStorageKey,
+  isDatabaseSupported,
+  openDocumentDatabase,
+  isDatabaseInitialized,
+  markDatabaseInitialized,
+  dbSaveDocument,
+  dbGetAllDocuments,
+  dbGetDocument,
+  dbDeleteDocument,
+  dbClearAllDocuments,
+  dbGetStorageStats,
 }
 
-export function isDatabaseSupported(): boolean {
-  return (
-    typeof window !== "undefined" && typeof window.indexedDB !== "undefined"
-  )
-}
-
-let dbInstance: IDBDatabase | null = null
-
-export function openDocumentDatabase(): Promise<IDBDatabase | null> {
-  if (!isDatabaseSupported()) {
-    return Promise.resolve(null)
-  }
-
-  if (dbInstance) {
-    return Promise.resolve(dbInstance)
-  }
-
-  return new Promise((resolve) => {
-    try {
-      const request = window.indexedDB.open(DB_NAME, DB_VERSION)
-
-      request.onupgradeneeded = (event) => {
-        const db = (event.target as IDBOpenDBRequest).result
-
-        if (!db.objectStoreNames.contains(DOC_STORE)) {
-          const store = db.createObjectStore(DOC_STORE, { keyPath: "id" })
-
-          store.createIndex("name", "name", { unique: false })
-
-          store.createIndex("category", "category", { unique: false })
-
-          store.createIndex("toolSource", "toolSource", { unique: false })
-
-          store.createIndex("persistedAt", "persistedAt", { unique: false })
-        }
-
-        if (!db.objectStoreNames.contains(META_STORE)) {
-          db.createObjectStore(META_STORE, { keyPath: "key" })
-        }
-      }
-
-      request.onsuccess = (event) => {
-        dbInstance = (event.target as IDBOpenDBRequest).result
-
-        dbInstance.onclose = () => {
-          dbInstance = null
-        }
-
-        dbInstance.onerror = () => {}
-
-        resolve(dbInstance)
-      }
-
-      request.onerror = () => {
-        resolve(null)
-      }
-    } catch {
-      resolve(null)
-    }
-  })
-}
-
-export async function isDatabaseInitialized(): Promise<boolean> {
-  if (typeof localStorage !== "undefined") {
-    try {
-      if (localStorage.getItem(INITIALIZED_KEY) === "true") {
-        return true
-      }
-    } catch {}
-  }
-
-  const db = await openDocumentDatabase()
-
-  if (!db) return false
-
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(META_STORE, "readonly")
-
-      const store = tx.objectStore(META_STORE)
-
-      const req = store.get("is_initialized")
-
-      req.onsuccess = () => {
-        resolve(!!req.result?.value)
-      }
-
-      req.onerror = () => resolve(false)
-    } catch {
-      resolve(false)
-    }
-  })
-}
-
-export async function markDatabaseInitialized(): Promise<void> {
-  if (typeof localStorage !== "undefined") {
-    try {
-      localStorage.setItem(INITIALIZED_KEY, "true")
-    } catch {}
-  }
-
-  const db = await openDocumentDatabase()
-
-  if (!db) return
-
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(META_STORE, "readwrite")
-
-      const store = tx.objectStore(META_STORE)
-
-      store.put({ key: "is_initialized", value: true, updatedAt: Date.now() })
-
-      tx.oncomplete = () => resolve()
-
-      tx.onerror = () => resolve()
-    } catch {
-      resolve()
-    }
-  })
-}
-
-export async function dbSaveDocument(
-  doc: SessionDocument & { persistedAt?: number },
-): Promise<SessionDocument> {
-  const record = {
-    ...doc,
-
-    persistedAt: doc.persistedAt || Date.now(),
-  }
-
-  const db = await openDocumentDatabase()
-
-  if (!db) return doc
-
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(DOC_STORE, "readwrite")
-
-      const store = tx.objectStore(DOC_STORE)
-
-      const req = store.put(record)
-
-      req.onsuccess = () => {
-        markDatabaseInitialized().then(() => resolve(record))
-      }
-
-      req.onerror = () => {
-        resolve(record)
-      }
-    } catch {
-      resolve(record)
-    }
-  })
-}
-
-export async function dbGetAllDocuments(): Promise<SessionDocument[]> {
-  const db = await openDocumentDatabase()
-
-  if (!db) return []
-
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(DOC_STORE, "readonly")
-
-      const store = tx.objectStore(DOC_STORE)
-
-      const req = store.getAll()
-
-      req.onsuccess = () => {
-        const results = (req.result || []) as (SessionDocument & {
-          persistedAt?: number
-        })[]
-
-        results.sort((a, b) => (b.persistedAt || 0) - (a.persistedAt || 0))
-
-        resolve(results)
-      }
-
-      req.onerror = () => {
-        resolve([])
-      }
-    } catch {
-      resolve([])
-    }
-  })
-}
-
-export async function dbGetDocument(
-  id: string,
-): Promise<SessionDocument | null> {
-  const db = await openDocumentDatabase()
-
-  if (!db) return null
-
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(DOC_STORE, "readonly")
-
-      const store = tx.objectStore(DOC_STORE)
-
-      const req = store.get(id)
-
-      req.onsuccess = () => {
-        resolve(req.result || null)
-      }
-
-      req.onerror = () => resolve(null)
-    } catch {
-      resolve(null)
-    }
-  })
-}
-
-export async function dbDeleteDocument(id: string): Promise<boolean> {
-  const db = await openDocumentDatabase()
-
-  if (!db) return false
-
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(DOC_STORE, "readwrite")
-
-      const store = tx.objectStore(DOC_STORE)
-
-      const req = store.delete(id)
-
-      req.onsuccess = () => {
-        markDatabaseInitialized().then(() => resolve(true))
-      }
-
-      req.onerror = () => {
-        resolve(false)
-      }
-    } catch {
-      resolve(false)
-    }
-  })
-}
-
-export async function dbClearAllDocuments(): Promise<void> {
-  const db = await openDocumentDatabase()
-
-  if (!db) return
-
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(DOC_STORE, "readwrite")
-
-      const store = tx.objectStore(DOC_STORE)
-
-      const req = store.clear()
-
-      req.onsuccess = () => {
-        markDatabaseInitialized().then(() => resolve())
-      }
-
-      req.onerror = () => resolve()
-    } catch {
-      resolve()
-    }
-  })
-}
-
-export async function dbGetStorageStats(): Promise<DatabaseStats> {
-  const docs = await dbGetAllDocuments()
-
-  let totalBytes = 0
-
-  for (const doc of docs) {
-    if (doc.rawSize) {
-      totalBytes += doc.rawSize
-    } else if (doc.blob) {
-      totalBytes += doc.blob.size
-    } else if (doc.contentSnippet) {
-      totalBytes += doc.contentSnippet.length
-    }
-  }
-
-  let formatted = `${totalBytes} B`
-
-  if (totalBytes >= 1024 * 1024) {
-    formatted = `${(totalBytes / (1024 * 1024)).toFixed(1)} MB`
-  } else if (totalBytes >= 1024) {
-    formatted = `${(totalBytes / 1024).toFixed(1)} KB`
-  }
-
-  return {
-    count: docs.length,
-
-    totalBytes,
-
-    formattedSize: formatted,
-  }
-}
+export type { DatabaseStats } from "./documentDb"
 
 export function getSampleDocuments(): SessionDocument[] {
   return [
@@ -19604,35 +19380,30 @@ export function getSampleDocuments(): SessionDocument[] {
 // In browser environments with IndexedDB, hydrate inMemoryDocs from the database
 
 if (typeof window !== "undefined" && isDatabaseSupported()) {
+  const scope = getDocumentScope()
+
   dbGetAllDocuments()
 
-    .then((stored) => {
+    .then(async (stored) => {
+      if (getDocumentScope() !== scope) return
       if (stored && stored.length > 0) {
         inMemoryDocs = stored
 
         stored.forEach((d) => {
-          if (d.blob) inMemoryBlobCache.set(d.id, d.blob)
+          if (d.blob) inMemoryBlobCache.set(getDocumentStorageKey(d.id), d.blob)
         })
 
         saveToStorage(stored)
-      } else {
-        const hasInit =
-          typeof localStorage !== "undefined" &&
-          localStorage.getItem("masterfilepro_db_initialized") === "true"
+      } else if (!(await isDatabaseInitialized())) {
+        if (getDocumentScope() !== scope) return
+        const samples = getSampleDocuments()
 
-        if (!hasInit) {
-          const samples = getSampleDocuments()
+        inMemoryDocs = samples
 
-          inMemoryDocs = samples
+        saveToStorage(samples)
 
-          saveToStorage(samples)
-
-          Promise.all(samples.map((s) => dbSaveDocument(s)))
-
-            .then(() => markDatabaseInitialized())
-
-            .catch(() => {})
-        }
+        await Promise.all(samples.map((s) => dbSaveDocument(s)))
+        await markDatabaseInitialized(scope)
       }
     })
 
@@ -19640,11 +19411,13 @@ if (typeof window !== "undefined" && isDatabaseSupported()) {
 }
 
 export function getSessionDocuments(): SessionDocument[] {
+  const scope = ensureDocumentScope()
+
   let list: SessionDocument[] = []
 
   if (typeof sessionStorage !== "undefined") {
     try {
-      const stored = sessionStorage.getItem("masterfilepro-session-docs")
+      const stored = sessionStorage.getItem(sessionDocumentsKey(scope))
 
       if (stored) {
         const parsed = JSON.parse(stored)
@@ -19667,9 +19440,14 @@ export function getSessionDocuments(): SessionDocument[] {
 
   const isBrowser = typeof window !== "undefined"
 
-  const isInitialized =
-    typeof localStorage !== "undefined" &&
-    localStorage.getItem("masterfilepro_db_initialized") === "true"
+  let isInitialized = initializedDocumentScopes.has(scope)
+
+  if (!isInitialized && typeof localStorage !== "undefined") {
+    try {
+      isInitialized =
+        localStorage.getItem(`${INITIALIZED_PREFIX}${scope}`) === "true"
+    } catch {}
+  }
 
   if (!list.length) {
     // In Node test environment or uninitialized browser, populate starter samples
@@ -19680,10 +19458,9 @@ export function getSessionDocuments(): SessionDocument[] {
       saveToStorage(list)
 
       if (isBrowser && isDatabaseSupported()) {
-        Promise.all(list.map((d) => dbSaveDocument(d)))
-
-          .then(() => markDatabaseInitialized())
-
+        initializedDocumentScopes.add(scope)
+        void Promise.all(list.map((d) => dbSaveDocument(d)))
+          .then(() => markDatabaseInitialized(scope))
           .catch(() => {})
       }
     }
@@ -19692,11 +19469,35 @@ export function getSessionDocuments(): SessionDocument[] {
   return list.map((doc) => ({
     ...doc,
 
-    blob: inMemoryBlobCache.get(doc.id) || doc.blob,
+    blob:
+      inMemoryBlobCache.get(getDocumentStorageKey(doc.id)) || doc.blob,
   }))
 }
 
+export async function refreshSessionDocuments(): Promise<SessionDocument[]> {
+  const scope = ensureDocumentScope()
+
+  if (isDatabaseSupported()) {
+    const stored = await dbGetAllDocuments()
+    if (getDocumentScope() !== scope) return getSessionDocuments()
+    if (stored.length > 0) {
+      inMemoryDocs = stored
+      stored.forEach((doc) => {
+        if (doc.blob) {
+          inMemoryBlobCache.set(getDocumentStorageKey(doc.id), doc.blob)
+        }
+      })
+      saveToStorage(stored)
+      return getSessionDocuments()
+    }
+  }
+
+  return getSessionDocuments()
+}
+
 function saveToStorage(docs: SessionDocument[]) {
+  const scope = ensureDocumentScope()
+
   inMemoryDocs = docs
 
   if (typeof sessionStorage !== "undefined") {
@@ -19708,7 +19509,7 @@ function saveToStorage(docs: SessionDocument[]) {
       })
 
       sessionStorage.setItem(
-        "masterfilepro-session-docs",
+        sessionDocumentsKey(scope),
 
         JSON.stringify(serializable),
       )
@@ -19736,8 +19537,10 @@ export function saveSessionDocument(
 
   const size = doc.size || formatByteSize(rawSize)
 
+  const scope = ensureDocumentScope()
+
   if (doc.blob) {
-    inMemoryBlobCache.set(id, doc.blob)
+    inMemoryBlobCache.set(getDocumentStorageKey(id), doc.blob)
   }
 
   const newDoc: SessionDocument = {
@@ -19778,7 +19581,8 @@ export function saveSessionDocument(
 
   if (typeof localStorage !== "undefined") {
     try {
-      localStorage.setItem("masterfilepro_db_initialized", "true")
+      localStorage.setItem(`${INITIALIZED_PREFIX}${scope}`, "true")
+      initializedDocumentScopes.add(scope)
     } catch {}
   }
 
@@ -19786,6 +19590,8 @@ export function saveSessionDocument(
 }
 
 export function deleteSessionDocument(idOrName: string): boolean {
+  const scope = ensureDocumentScope()
+
   const current = getSessionDocuments()
 
   const target = current.find((d) => d.id === idOrName || d.name === idOrName)
@@ -19796,10 +19602,10 @@ export function deleteSessionDocument(idOrName: string): boolean {
 
   if (filtered.length !== current.length) {
     if (target?.id) {
-      inMemoryBlobCache.delete(target.id)
+      inMemoryBlobCache.delete(getDocumentStorageKey(target.id))
     }
 
-    inMemoryBlobCache.delete(idOrName)
+    inMemoryBlobCache.delete(getDocumentStorageKey(idOrName))
 
     saveToStorage(filtered)
 
@@ -19815,7 +19621,8 @@ export function deleteSessionDocument(idOrName: string): boolean {
 
     if (typeof localStorage !== "undefined") {
       try {
-        localStorage.setItem("masterfilepro_db_initialized", "true")
+        localStorage.setItem(`${INITIALIZED_PREFIX}${scope}`, "true")
+        initializedDocumentScopes.add(scope)
       } catch {}
     }
 
@@ -19826,19 +19633,22 @@ export function deleteSessionDocument(idOrName: string): boolean {
 }
 
 export function clearSessionDocuments(): void {
+  const scope = ensureDocumentScope()
+
   inMemoryBlobCache.clear()
 
   inMemoryDocs = []
 
   if (typeof sessionStorage !== "undefined") {
     try {
-      sessionStorage.removeItem("masterfilepro-session-docs")
+      sessionStorage.removeItem(sessionDocumentsKey(scope))
     } catch {}
   }
 
   if (typeof localStorage !== "undefined") {
     try {
-      localStorage.removeItem("masterfilepro_db_initialized")
+      localStorage.setItem(`${INITIALIZED_PREFIX}${scope}`, "true")
+      initializedDocumentScopes.add(scope)
     } catch {}
   }
 
@@ -19850,6 +19660,8 @@ export function clearSessionDocuments(): void {
 }
 
 export async function reloadSampleDocuments(): Promise<SessionDocument[]> {
+  const scope = ensureDocumentScope()
+
   const samples = getSampleDocuments()
 
   inMemoryDocs = samples
@@ -19859,7 +19671,15 @@ export async function reloadSampleDocuments(): Promise<SessionDocument[]> {
   if (isDatabaseSupported()) {
     await dbClearAllDocuments()
 
+    if (getDocumentScope() !== scope) return getSessionDocuments()
+
     await Promise.all(samples.map((s) => dbSaveDocument(s)))
+
+    if (getDocumentScope() !== scope) return getSessionDocuments()
+
+    await markDatabaseInitialized(scope)
+
+    if (getDocumentScope() !== scope) return getSessionDocuments()
   }
 
   return samples

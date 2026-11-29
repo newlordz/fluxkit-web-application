@@ -218,6 +218,8 @@ async function saveToServerDatabase(payload: {
 
   email: string
 
+  currentPassword: string
+
   passwordChanged?: boolean
 }): Promise<{ ok: boolean ; message: string }> {
   try {
@@ -257,8 +259,6 @@ export async function updateAdminSettings(options: {
   currentPassword?: string
 
   newPassword?: string
-
-  overrideAuthCheck?: boolean
 }): Promise<{ success: boolean ; message: string }> {
   const currentConfig = getAdminConfig()
 
@@ -272,6 +272,8 @@ export async function updateAdminSettings(options: {
   const currentPassword = options.currentPassword || ""
 
   const newPassword = options.newPassword || ""
+
+  const emailChanged = cleanEmail !== currentConfig.email.trim().toLowerCase()
 
   if (!cleanName) {
     throw new Error("Administrator name cannot be empty.")
@@ -300,13 +302,24 @@ export async function updateAdminSettings(options: {
       )
     }
 
-  } else if (cleanEmail !== currentConfig.email && !options.overrideAuthCheck) {
+  } else if (emailChanged) {
     if (!currentPassword) {
       throw new Error(
         "Please enter your current password to authorize changes.",
       )
     }
   }
+
+  const serverSave = await saveToServerDatabase({
+    name: cleanName,
+
+    email: cleanEmail,
+
+    currentPassword: newPassword || currentPassword,
+
+    passwordChanged: Boolean(newPassword),
+  })
+  if (!serverSave.ok) throw new Error(serverSave.message)
 
   const now = new Date().toISOString()
 
@@ -393,19 +406,9 @@ export async function updateAdminSettings(options: {
     })
   }
 
-  // 5. Save to client-side IndexedDB database
+  // 5. Save the profile to the client-side IndexedDB cache after the server accepts it.
 
   await saveToIndexedDB(updatedRecord)
-
-  // 6. Save the profile through the server API
-
-  await saveToServerDatabase({
-    name: cleanName,
-
-    email: cleanEmail,
-
-    passwordChanged: Boolean(newPassword),
-  })
 
   return {
     success: true,
@@ -498,10 +501,18 @@ export async function initializeDatabaseSync(): Promise<DatabaseStatus> {
  * Restores the default administrator name and email in the local config store.
  * The password itself is only ever changed through the server.
  */
-export async function resetAdminToDefaults(): Promise<{
+export async function resetAdminToDefaults(currentPassword: string): Promise<{
   success: boolean
   message: string
 }> {
+  if (!currentPassword) throw new Error("Please enter your current administrator password.")
+  const serverSave = await saveToServerDatabase({
+    name: DEFAULT_ADMIN_CONFIG.name,
+    email: DEFAULT_ADMIN_CONFIG.email,
+    currentPassword,
+  })
+  if (!serverSave.ok) throw new Error(serverSave.message)
+
   const now = new Date().toISOString()
   const record: AdminDatabaseRecord = {
     ...DEFAULT_ADMIN_CONFIG,
@@ -510,10 +521,6 @@ export async function resetAdminToDefaults(): Promise<{
 
   saveAdminConfigToLocal(record)
   await saveToIndexedDB(record)
-  await saveToServerDatabase({
-    name: record.name,
-    email: record.email,
-  })
 
   return {
     success: true,

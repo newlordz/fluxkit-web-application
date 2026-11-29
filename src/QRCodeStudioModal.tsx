@@ -46,11 +46,90 @@ export interface QRCodeStudioModalHandle {
   renderValue: (value: string) => Promise<string>
 }
 
-type DotStyle = "square" | "rounded" | "dots" | "classy"
-type CornerStyle = "square" | "rounded" | "circle"
-type FrameStyle = "none" | "banner-bottom" | "polaroid" | "minimal-pill"
-type ColorMode = "solid" | "linear-gradient" | "radial-gradient"
-type ErrorCorrectionLevel = "L" | "M" | "Q" | "H"
+export type DotStyle = "square" | "rounded" | "dots" | "classy"
+export type CornerStyle = "square" | "rounded" | "circle"
+export type FrameStyle = "none" | "banner-bottom" | "polaroid" | "minimal-pill"
+export type ColorMode = "solid" | "linear-gradient" | "radial-gradient"
+export type ErrorCorrectionLevel = "L" | "M" | "Q" | "H"
+
+export interface QRDesignState {
+  colorMode: ColorMode
+  fgColor: string
+  fgColor2: string
+  bgColor: string
+  isTransparent: boolean
+  customEyeColor: boolean
+  eyeColor: string
+  dotStyle: DotStyle
+  cornerOuterStyle: CornerStyle
+  cornerInnerStyle: CornerStyle
+  hasLogo: boolean
+  selectedPresetLogo: string
+  logoShape: "circle" | "rounded" | "square"
+  logoSizePercent: number
+  logoBgColor: string
+  frameStyle: FrameStyle
+  frameText: string
+  frameColor: string
+  frameTextColor: string
+  ecl: ErrorCorrectionLevel
+  margin: number
+  resolution: number
+}
+
+const DESIGN_STORAGE_KEY = "masterfilepro-qr-design-v1"
+
+const DESIGN_DEFAULTS: QRDesignState = {
+  colorMode: "solid",
+  fgColor: "#0f172a",
+  fgColor2: "#00C9B7",
+  bgColor: "#ffffff",
+  isTransparent: false,
+  customEyeColor: false,
+  eyeColor: "#06204D",
+  dotStyle: "rounded",
+  cornerOuterStyle: "rounded",
+  cornerInnerStyle: "circle",
+  hasLogo: false,
+  selectedPresetLogo: "link",
+  logoShape: "circle",
+  logoSizePercent: 22,
+  logoBgColor: "#ffffff",
+  frameStyle: "none",
+  frameText: "SCAN ME",
+  frameColor: "#0f172a",
+  frameTextColor: "#ffffff",
+  ecl: "H",
+  margin: 2,
+  resolution: 1000,
+}
+
+function readStoredDesign(): QRDesignState | null {
+  try {
+    if (typeof localStorage === "undefined") return null
+    const raw = localStorage.getItem(DESIGN_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== "object") return null
+    return { ...DESIGN_DEFAULTS, ...parsed }
+  } catch {
+    return null
+  }
+}
+
+export function hasSavedQrDesign(): boolean {
+  return readStoredDesign() !== null
+}
+
+function persistDesign(design: QRDesignState) {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(DESIGN_STORAGE_KEY, JSON.stringify(design))
+    }
+  } catch {
+    // Private browsing or full quota: customization still works for this session.
+  }
+}
 
 interface CustomLogo {
   src: string
@@ -166,42 +245,61 @@ const QRCodeStudioModal = React.forwardRef<
   const [activeTab, setActiveTab] =
     useState<"colors" | "shapes" | "logo" | "frame" | "settings">("colors")
 
+  // Start from the design the user last applied, so customizations stick.
+  const [initialDesign] = useState<QRDesignState>(
+    () => readStoredDesign() || DESIGN_DEFAULTS,
+  )
+
   // Color options
-  const [colorMode, setColorMode] = useState<ColorMode>("solid")
-  const [fgColor, setFgColor] = useState("#0f172a")
-  const [fgColor2, setFgColor2] = useState("#00C9B7")
-  const [bgColor, setBgColor] = useState("#ffffff")
-  const [isTransparent, setIsTransparent] = useState(false)
-  const [customEyeColor, setCustomEyeColor] = useState(false)
-  const [eyeColor, setEyeColor] = useState("#06204D")
+  const [colorMode, setColorMode] = useState<ColorMode>(initialDesign.colorMode)
+  const [fgColor, setFgColor] = useState(initialDesign.fgColor)
+  const [fgColor2, setFgColor2] = useState(initialDesign.fgColor2)
+  const [bgColor, setBgColor] = useState(initialDesign.bgColor)
+  const [isTransparent, setIsTransparent] = useState(
+    initialDesign.isTransparent,
+  )
+  const [customEyeColor, setCustomEyeColor] = useState(
+    initialDesign.customEyeColor,
+  )
+  const [eyeColor, setEyeColor] = useState(initialDesign.eyeColor)
 
   // Shapes & patterns
-  const [dotStyle, setDotStyle] = useState<DotStyle>("rounded")
-  const [cornerOuterStyle, setCornerOuterStyle] =
-    useState<CornerStyle>("rounded")
-  const [cornerInnerStyle, setCornerInnerStyle] =
-    useState<CornerStyle>("circle")
+  const [dotStyle, setDotStyle] = useState<DotStyle>(initialDesign.dotStyle)
+  const [cornerOuterStyle, setCornerOuterStyle] = useState<CornerStyle>(
+    initialDesign.cornerOuterStyle,
+  )
+  const [cornerInnerStyle, setCornerInnerStyle] = useState<CornerStyle>(
+    initialDesign.cornerInnerStyle,
+  )
 
   // Logo & Branding
-  const [hasLogo, setHasLogo] = useState(false)
-  const [selectedPresetLogo, setSelectedPresetLogo] = useState<string>("link")
+  const [hasLogo, setHasLogo] = useState(initialDesign.hasLogo)
+  const [selectedPresetLogo, setSelectedPresetLogo] = useState<string>(
+    initialDesign.selectedPresetLogo,
+  )
   const [uploadedLogo, setUploadedLogo] = useState<CustomLogo | null>(null)
   const [logoShape, setLogoShape] = useState<"circle" | "rounded" | "square">(
-    "circle",
+    initialDesign.logoShape,
   )
-  const [logoSizePercent, setLogoSizePercent] = useState<number>(22) // percentage of QR width (15-28%)
-  const [logoBgColor, setLogoBgColor] = useState("#ffffff")
+  const [logoSizePercent, setLogoSizePercent] = useState<number>(
+    initialDesign.logoSizePercent,
+  ) // percentage of QR width (15-28%)
+  const [logoBgColor, setLogoBgColor] = useState(initialDesign.logoBgColor)
 
   // Frame & Text
-  const [frameStyle, setFrameStyle] = useState<FrameStyle>("none")
-  const [frameText, setFrameText] = useState("SCAN ME")
-  const [frameColor, setFrameColor] = useState("#0f172a")
-  const [frameTextColor, setFrameTextColor] = useState("#ffffff")
+  const [frameStyle, setFrameStyle] = useState<FrameStyle>(
+    initialDesign.frameStyle,
+  )
+  const [frameText, setFrameText] = useState(initialDesign.frameText)
+  const [frameColor, setFrameColor] = useState(initialDesign.frameColor)
+  const [frameTextColor, setFrameTextColor] = useState(
+    initialDesign.frameTextColor,
+  )
 
   // Settings
-  const [ecl, setEcl] = useState<ErrorCorrectionLevel>("H")
-  const [margin, setMargin] = useState(2)
-  const [resolution, setResolution] = useState(1000)
+  const [ecl, setEcl] = useState<ErrorCorrectionLevel>(initialDesign.ecl)
+  const [margin, setMargin] = useState(initialDesign.margin)
+  const [resolution, setResolution] = useState(initialDesign.resolution)
 
   // Status & copy feedback
   const [copied, setCopied] = useState(false)
@@ -975,6 +1073,32 @@ const QRCodeStudioModal = React.forwardRef<
         setMargin(margin)
         setResolution(resolution)
       }
+      // Save the applied look so it survives closing the studio, switching
+      // tools, and reloading, and is reused by every future QR generation.
+      persistDesign({
+        colorMode,
+        fgColor,
+        fgColor2,
+        bgColor,
+        isTransparent,
+        customEyeColor,
+        eyeColor,
+        dotStyle,
+        cornerOuterStyle,
+        cornerInnerStyle,
+        hasLogo,
+        selectedPresetLogo,
+        logoShape,
+        logoSizePercent,
+        logoBgColor,
+        frameStyle,
+        frameText,
+        frameColor,
+        frameTextColor,
+        ecl,
+        margin,
+        resolution,
+      })
       onApply(currentDataUrl)
       handleClose()
     }

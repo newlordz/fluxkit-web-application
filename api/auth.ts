@@ -1,5 +1,6 @@
 import type { ServerResponse } from "node:http"
-import { cors, json, type ApiRequest } from "../server/_lib/db.ts"
+import { cors, json, readBody, type ApiRequest } from "../server/_lib/db.ts"
+import { canonicalAuthSubject } from "../server/_lib/emailPolicy.ts"
 import { consumeAuthRateLimit } from "../server/_lib/auth.ts"
 import google from "../server/auth/google.ts"
 import login from "../server/auth/login.ts"
@@ -7,7 +8,9 @@ import password from "../server/auth/password.ts"
 import register from "../server/auth/register.ts"
 import resetConfirm from "../server/auth/reset-confirm.ts"
 import resetRequest from "../server/auth/reset-request.ts"
+import resendVerification from "../server/auth/resend-verification.ts"
 import session from "../server/auth/session.ts"
+import verifyEmail from "../server/auth/verify-email.ts"
 
 type AuthHandler = (req: ApiRequest, res: ServerResponse) => Promise<unknown>
 
@@ -21,7 +24,9 @@ const HANDLERS: Record<string, AuthHandler> = {
   password,
   "reset-request": resetRequest,
   "reset-confirm": resetConfirm,
+  "resend-verification": resendVerification,
   session,
+  "verify-email": verifyEmail,
 }
 
 const RATE_LIMITS: Record<string, { limit: number; windowSeconds: number }> = {
@@ -31,6 +36,32 @@ const RATE_LIMITS: Record<string, { limit: number; windowSeconds: number }> = {
   register: { limit: 5, windowSeconds: 3600 },
   "reset-request": { limit: 5, windowSeconds: 3600 },
   "reset-confirm": { limit: 20, windowSeconds: 900 },
+  "resend-verification": { limit: 5, windowSeconds: 3600 },
+  "verify-email": { limit: 20, windowSeconds: 900 },
+}
+
+// These bodies are tiny and name the account being targeted, so the limiter can
+// count attempts per account as well as per address. Parsing once here and
+// caching it on the request means the route handler reads the same body.
+const ACCOUNT_SCOPED_ACTIONS = new Set([
+  "login",
+  "register",
+  "reset-request",
+  "reset-confirm",
+  "verify-email",
+])
+
+async function readRateLimitSubject(req: ApiRequest, action: string): Promise<string> {
+  if (!ACCOUNT_SCOPED_ACTIONS.has(action)) return ""
+  try {
+    const body = await readBody(req, 16 * 1024)
+    if (body && typeof body === "object") req.body = body
+    if (typeof body?.email !== "string") return ""
+    // Tags and Google dots are folded so one inbox cannot open a new bucket.
+    return canonicalAuthSubject(body.email).slice(0, 254)
+  } catch {
+    return ""
+  }
 }
 
 export default async function handler(req: ApiRequest, res: ServerResponse) {
@@ -45,9 +76,15 @@ export default async function handler(req: ApiRequest, res: ServerResponse) {
   const limit = req.method === "POST" ? RATE_LIMITS[action] : undefined
   if (limit) {
     try {
-      const result = await consumeAuthRateLimit(req, action, limit.limit, limit.windowSeconds)
-      if (!result.allowed) {
-        res.setHeader("Retry-After", String(result.retryAfterSeconds))
+      const subject = await readRateLimitSubject(req, action)
+      const checks = [consumeAuthRateLimit(req, action, limit.limit, limit.windowSeconds)]
+      if (subject) {
+        checks.push(consumeAuthRateLimit(req, action, limit.limit, limit.windowSeconds, subject))
+      }
+      const results = await Promise.all(checks)
+      const blocked = results.find((result) => !result.allowed)
+      if (blocked) {
+        res.setHeader("Retry-After", String(blocked.retryAfterSeconds))
         return json(res, 429, { ok: false, error: "Too many attempts. Please try again later." })
       }
     } catch (err) {

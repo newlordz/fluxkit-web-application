@@ -1,7 +1,9 @@
 import type { IncomingMessage, ServerResponse } from "node:http"
 import crypto from "node:crypto"
 import { cors, json, queryAuthoritative, readBody } from "../_lib/db.ts"
-import { createSession, generateSalt, hashPasswordScrypt } from "../_lib/auth.ts"
+import { createSession, createVerificationCode, generateSalt, hashPasswordScrypt } from "../_lib/auth.ts"
+import { isDisposableEmailAddress } from "../_lib/emailPolicy.ts"
+import { sendVerificationEmail, verificationMailConfigured } from "../_lib/mail.ts"
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   cors(req, res)
@@ -17,9 +19,24 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
       return json(res, 400, { ok: false, error: "Please enter a valid email address." })
     }
+    if (isDisposableEmailAddress(email)) {
+      return json(res, 400, {
+        ok: false,
+        error: "Disposable inboxes aren't supported. Please sign up with a permanent email address.",
+        code: "disposable_email",
+      })
+    }
     if (name.length > 120) return json(res, 400, { ok: false, error: "Name must be 120 characters or fewer." })
     if (password.length < 12 || password.length > 1024) {
       return json(res, 400, { ok: false, error: "Password must be between 12 and 1024 characters." })
+    }
+    // Without a working mailbox the account could never be verified, so sign-up
+    // fails closed instead of creating a record that is locked out of the cloud.
+    if (!verificationMailConfigured()) {
+      return json(res, 503, {
+        ok: false,
+        error: "Sign-up is temporarily unavailable. Please try again shortly.",
+      })
     }
 
     const id = `usr_${Date.now().toString(36)}_${crypto.randomBytes(8).toString("hex")}`
@@ -41,10 +58,26 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       [id],
     )
 
+    // The session is issued so the new account can finish setup, but every billed
+    // cloud endpoint refuses it until the emailed code is entered.
+    let verificationSent = false
+    try {
+      const code = await createVerificationCode(id, email)
+      await sendVerificationEmail(email, code)
+      verificationSent = true
+    } catch (verifyError) {
+      await queryAuthoritative(
+        `update email_verifications set used_at = now() where user_id = $1 and used_at is null`,
+        [id],
+      ).catch(() => {})
+      console.error("Verification email failed", verifyError)
+    }
+
     return json(res, 201, {
       ok: true,
       token,
       expiresAt: expiresAt.toISOString(),
+      verificationSent,
       user: {
         id: user.id,
         email: user.email,
@@ -54,6 +87,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         subscriptionTier: user.subscription_tier,
         proStatus: user.pro_status,
         unlockedTools: user.unlocked_tools,
+        emailVerified: false,
       },
     })
   } catch (err: any) {

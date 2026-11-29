@@ -37,7 +37,7 @@ function createHarness() {
   function load(name) {
     const full = path.resolve("src", name)
     if (cache.has(full)) return cache.get(full)
-    const filename = fs.existsSync(full + ".tsx") ? full + ".tsx" : full + ".ts"
+    const filename = fs.existsSync(full) ? full : fs.existsSync(full + ".tsx") ? full + ".tsx" : full + ".ts"
     if (!fs.existsSync(filename)) return null
     const exports = {}
     cache.set(full, exports)

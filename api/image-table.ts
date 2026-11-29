@@ -1,9 +1,9 @@
 import { cors, json } from "../server/_lib/db.ts"
 import { readPaidBody, requirePaidAccess } from "../server/_lib/gateway.ts"
 import {
-  countApiUsage,
-  getProviderSecret,
-  recordApiCall,
+  completeApiCall,
+  getProviderSecretByKeyId,
+  reserveApiCall,
 } from "../server/_lib/providers.ts"
 import {
   extractImageTableWithGemini,
@@ -94,8 +94,9 @@ export default async function handler(req: any, res: any) {
   const actor = await requirePaidAccess(req, res, "google", "image-to-excel")
   if (!actor) return
 
-  try {
-    const body = await readPaidBody(req, res)
+  let usageId: string | null = null
+  let completed = false
+  try {    const body = await readPaidBody(req, res)
     if (!body) return
 
     let image: { bytes: Buffer; mimeType: string }
@@ -112,49 +113,54 @@ export default async function handler(req: any, res: any) {
 
     const dayStart = new Date()
     dayStart.setUTCHours(0, 0, 0, 0)
-    const [userCalls, totalCalls] = await Promise.all([
-      countApiUsage("google", {
+    const reserveAttempt = async () => {
+      const reservation = await reserveApiCall("google", "image-to-excel", actor.id, {
         since: dayStart,
-        tool: "image-to-excel",
-        userId: actor.id,
-      }),
-      countApiUsage("google", { since: dayStart }),
-    ])
-    if (userCalls >= configuredLimit("GEMINI_USER_DAILY_REQUEST_LIMIT", DEFAULT_USER_DAILY_REQUEST_LIMIT)) {
-      json(res, 429, {
-        ok: false,
-        code: "daily_user_limit",
-        error: "Your daily cloud extraction allowance is used up. Local OCR is still available.",
+        dailyLimit: configuredLimit("GEMINI_USER_DAILY_REQUEST_LIMIT", DEFAULT_USER_DAILY_REQUEST_LIMIT),
+        serviceDailyLimit: configuredLimit("GEMINI_DAILY_REQUEST_LIMIT", DEFAULT_DAILY_REQUEST_LIMIT),
       })
-      return
-    }
-    if (totalCalls >= configuredLimit("GEMINI_DAILY_REQUEST_LIMIT", DEFAULT_DAILY_REQUEST_LIMIT)) {
-      json(res, 429, {
-        ok: false,
-        code: "daily_service_limit",
-        error: "Cloud extraction is at capacity right now. Local OCR is still available.",
-      })
-      return
-    }
+      if (!reservation.ok) {
+        const quotaExhausted = reservation.reason === "quota_exhausted"
+        const userLimit = reservation.reason === "daily_limit" && reservation.scope === "user"
+        const serviceLimit = reservation.reason === "daily_limit" && reservation.scope !== "user"
+        const status = quotaExhausted || serviceLimit ? 429 : userLimit ? 429 : 503
+        const code = quotaExhausted
+          ? "provider_quota"
+          : userLimit
+            ? "daily_user_limit"
+            : serviceLimit
+              ? "daily_service_limit"
+              : "cloud_unavailable"
+        throw new GeminiImageError("Cloud extraction quota is unavailable.", status, code)
+      }
 
-    const apiKey = await getProviderSecret("google", "apiKey", ["GEMINI_API_KEY"])
-    if (!apiKey) {
-      json(res, 503, {
-        ok: false,
-        code: "cloud_not_configured",
-        error: "Cloud extraction is not configured. Your local result is still available.",
-      })
-      return
+      usageId = reservation.usageId
+      completed = false
+      const apiKey = await getProviderSecretByKeyId(
+        "google",
+        "apiKey",
+        reservation.providerKeyId,
+        ["GEMINI_API_KEY"],
+      )
+      if (!apiKey) {
+        throw new GeminiImageError("Cloud extraction is not configured.", 503, "cloud_not_configured")
+      }
+      return apiKey
     }
 
     const result = await extractImageTableWithGemini(
       {
         imageBase64: body.imageBase64,
         mimeType: image.mimeType,
-        apiKey,
+        apiKey: "",
       },
       {
-        onCall: (status) => recordApiCall("google", "image-to-excel", actor.id, status),
+        beforeCall: reserveAttempt,
+        onCall: async (status) => {
+          if (!usageId || completed) return
+          completed = true
+          await completeApiCall(usageId, status)
+        },
       },
     )
 
@@ -181,5 +187,7 @@ export default async function handler(req: any, res: any) {
       code: "cloud_failed",
       error: "Cloud extraction failed. Your local result is still available.",
     })
+  } finally {
+    if (usageId && !completed) await completeApiCall(usageId, "error")
   }
 }

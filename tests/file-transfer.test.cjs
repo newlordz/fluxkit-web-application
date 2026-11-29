@@ -26,6 +26,16 @@ function loadTransferModule() {
 const transfer = loadTransferModule()
 const ORIGIN = "https://masterfilepro.com"
 const ROOM = "ABCDEFGHJK"
+const OTHER_ROOM = "KLMNPQRSTU"
+
+async function waitFor(predicate, message) {
+  const deadline = Date.now() + 5000
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  throw new Error(typeof message === "function" ? message() : message)
+}
 
 function createTransferHookHarness() {
   const refs = []
@@ -157,6 +167,23 @@ function createTransferHookHarness() {
 
   render()
 
+  function controlMessages(connection) {
+    return connection.messages
+      .filter((message) => typeof message === "string")
+      .map((message) => {
+        try { return JSON.parse(message) } catch { return null }
+      })
+      .filter(Boolean)
+  }
+
+  async function waitForLocalHello(connection) {
+    await waitFor(
+      () => controlMessages(connection).some((message) => message.type === "session-hello"),
+      "The local transfer handshake was not sent",
+    )
+    return controlMessages(connection).find((message) => message.type === "session-hello")
+  }
+
   async function openRoom(code = ROOM) {
     await hook.joinRoom(code)
     render()
@@ -167,7 +194,48 @@ function createTransferHookHarness() {
     if (!connection) throw new Error(`Transfer room did not connect: ${hook.error}`)
     connection.open = true
     connection.emit("open")
+    await waitForLocalHello(connection)
     return connection
+  }
+
+  async function openHost(code = ROOM) {
+    await hook.startHost(code)
+    render()
+    const peer = peers.at(-1)
+    if (!peer) throw new Error(`Transfer room did not start: ${hook.error}`)
+    peer.emit("open")
+    const connection = new MockConnection()
+    peer.emit("connection", connection)
+    connection.open = true
+    connection.emit("open")
+    await waitForLocalHello(connection)
+    return connection
+  }
+
+  async function acceptHostConnection() {
+    const peer = peers.at(-1)
+    const connection = new MockConnection()
+    peer.emit("connection", connection)
+    connection.open = true
+    connection.emit("open")
+    await waitForLocalHello(connection)
+    return connection
+  }
+
+  async function sendRemoteHello(connection, code = ROOM) {
+    const localHello = await waitForLocalHello(connection)
+    const remoteRole = hook.role === "send" ? "receive" : "send"
+    const remoteKey = await transfer.deriveTransferHandshakeKey(code)
+    const hello = await transfer.createSessionHello(remoteRole, "Remote test device", remoteKey)
+    connection.emit("data", transfer.serializeTransferMessage(hello))
+    return { hello, localHello }
+  }
+
+  async function authenticate(connection, code = ROOM) {
+    const { hello, localHello } = await sendRemoteHello(connection, code)
+    await waitFor(() => render().status === "connected", `Transfer handshake did not complete: ${hook.error}`)
+    const key = await transfer.deriveTransferSessionKey(code, localHello.nonce, hello.nonce, hook.role)
+    return { hello, key }
   }
 
   async function flush() {
@@ -175,24 +243,29 @@ function createTransferHookHarness() {
   }
 
   function offer(connection, value) {
-    connection.emit("data", transfer.serializeTransferMessage({ v: 1, type: "file-offer", offer: value }))
+    connection.emit("data", transfer.serializeTransferMessage({ v: 2, type: "file-offer", offer: value }))
   }
 
-  function chunk(connection, value) {
-    connection.emit("data", transfer.encodeTransferChunk(new TextEncoder().encode(value)))
+  async function chunk(connection, value, key, sequence) {
+    connection.emit("data", await transfer.encodeTransferChunk(new TextEncoder().encode(value), key, sequence))
   }
 
   function end(connection, transferId) {
-    connection.emit("data", transfer.serializeTransferMessage({ v: 1, type: "file-end", transferId }))
+    connection.emit("data", transfer.serializeTransferMessage({ v: 2, type: "file-end", transferId }))
   }
 
   return {
     render,
     openRoom,
+    openHost,
+    acceptHostConnection,
+    authenticate,
+    sendRemoteHello,
     flush,
     offer,
     chunk,
     end,
+    controlMessages,
     createdBlobs,
     get api() { return hook },
     setEstimate(value) { estimateImpl = value },
@@ -243,35 +316,79 @@ test("file offers strip control characters and reject oversized or malformed met
   assert.equal(transfer.validateFileOffer({ ...offer, mime: "x".repeat(256) }), null)
 })
 
-test("CRC32 matches the standard check value and detects chunk corruption", () => {
+test("the room-code handshake authenticates both roles and rejects tampering", async () => {
+  const senderKey = await transfer.deriveTransferHandshakeKey(ROOM)
+  const receiverKey = await transfer.deriveTransferHandshakeKey(ROOM)
+  const senderHello = await transfer.createSessionHello("send", "Sending device", senderKey)
+  const receiverHello = await transfer.createSessionHello("receive", "Receiving device", receiverKey)
+
+  assert.equal(await transfer.verifySessionHello(senderHello, "send", receiverKey), true)
+  assert.equal(await transfer.verifySessionHello(receiverHello, "receive", senderKey), true)
+  assert.equal(await transfer.verifySessionHello(senderHello, "receive", receiverKey), false)
+  assert.equal(await transfer.verifySessionHello(
+    { ...senderHello, deviceName: "Tampered device" },
+    "send",
+    receiverKey,
+  ), false)
+
+  const wrongCodeKey = await transfer.deriveTransferHandshakeKey(OTHER_ROOM)
+  assert.equal(await transfer.verifySessionHello(senderHello, "send", wrongCodeKey), false)
+  assert.deepEqual(transfer.parseTransferMessage(JSON.stringify(senderHello)), senderHello)
+  assert.equal(transfer.parseTransferMessage(JSON.stringify({ ...senderHello, v: 1 })), null)
+  assert.equal(transfer.parseTransferMessage(JSON.stringify({ ...senderHello, nonce: "short" })), null)
+})
+
+test("AES-GCM chunks provide confidentiality, authenticity, and replay protection", async () => {
+  const senderKey = await transfer.deriveTransferHandshakeKey(ROOM)
+  const receiverKey = await transfer.deriveTransferHandshakeKey(ROOM)
+  const senderHello = await transfer.createSessionHello("send", "Sending device", senderKey)
+  const receiverHello = await transfer.createSessionHello("receive", "Receiving device", receiverKey)
+  const senderSessionKey = await transfer.deriveTransferSessionKey(ROOM, senderHello.nonce, receiverHello.nonce, "send")
+  const receiverSessionKey = await transfer.deriveTransferSessionKey(ROOM, receiverHello.nonce, senderHello.nonce, "receive")
+  const wrongSessionKey = await transfer.deriveTransferSessionKey(OTHER_ROOM, senderHello.nonce, receiverHello.nonce, "send")
   const bytes = new TextEncoder().encode("123456789")
-  assert.equal(transfer.crc32(bytes), 0xcbf43926)
-  const frame = transfer.encodeTransferChunk(bytes)
-  assert.equal(frame.byteLength, bytes.length + 4)
-  const decoded = transfer.decodeTransferChunk(frame)
+  const frame = await transfer.encodeTransferChunk(bytes, senderSessionKey, 0)
+
+  assert.equal(frame.byteLength, bytes.length + transfer.CHUNK_FRAME_OVERHEAD)
+  assert.equal(new TextDecoder().decode(frame).includes("123456789"), false)
+  const decoded = await transfer.decodeTransferChunk(frame, receiverSessionKey, 0)
   assert.equal(decoded.valid, true)
   assert.deepEqual(Array.from(decoded.data), Array.from(bytes))
+  assert.equal((await transfer.decodeTransferChunk(frame, receiverSessionKey, 1)).valid, false)
+  assert.equal((await transfer.decodeTransferChunk(frame, wrongSessionKey, 0)).valid, false)
+
   const corrupted = frame.slice(0)
-  new Uint8Array(corrupted)[4] ^= 1
-  assert.equal(transfer.decodeTransferChunk(corrupted).valid, false)
-  assert.equal(transfer.decodeTransferChunk(new ArrayBuffer(3)), null)
-  assert.equal(transfer.decodeTransferChunk(new Uint8Array(transfer.CHUNK_SIZE + 5).buffer), null)
+  new Uint8Array(corrupted)[corrupted.byteLength - 1] ^= 1
+  assert.equal((await transfer.decodeTransferChunk(corrupted, receiverSessionKey, 0)).valid, false)
+  assert.equal(await transfer.decodeTransferChunk(new ArrayBuffer(3), receiverSessionKey, 0), null)
+  assert.equal(await transfer.decodeTransferChunk(
+    new Uint8Array(transfer.CHUNK_SIZE + transfer.CHUNK_FRAME_OVERHEAD + 1).buffer,
+    receiverSessionKey,
+    0,
+  ), null)
 })
 
 test("control messages accept only complete versioned protocol values", () => {
-  const hello = { v: 1, type: "session-hello", role: "receive", deviceName: "Phone · 1A2B" }
+  const hello = {
+    v: 2,
+    type: "session-hello",
+    role: "receive",
+    deviceName: "Phone · 1A2B",
+    nonce: "A".repeat(43),
+    proof: "B".repeat(43),
+  }
   assert.deepEqual(transfer.parseTransferMessage(JSON.stringify(hello)), hello)
-  assert.equal(transfer.parseTransferMessage(JSON.stringify({ ...hello, v: 2 })), null)
+  assert.equal(transfer.parseTransferMessage(JSON.stringify({ ...hello, v: 1 })), null)
   assert.equal(transfer.parseTransferMessage(JSON.stringify({ ...hello, role: "host" })), null)
-  assert.equal(transfer.parseTransferMessage(JSON.stringify({ v: 1, type: "unknown" })), null)
+  assert.equal(transfer.parseTransferMessage(JSON.stringify({ v: 2, type: "unknown" })), null)
   assert.equal(transfer.parseTransferMessage("x".repeat(17 * 1024)), null)
 
   const offer = { transferId: "one", name: "file.txt", size: 5, mime: "text/plain", lastModified: 1 }
-  const message = { v: 1, type: "file-offer", offer }
+  const message = { v: 2, type: "file-offer", offer }
   assert.deepEqual(transfer.parseTransferMessage(JSON.stringify(message)), message)
   assert.equal(transfer.parseTransferMessage(JSON.stringify({ ...message, offer: { ...offer, size: -1 } })), null)
-  assert.equal(transfer.parseTransferMessage(JSON.stringify({ v: 1, type: "chunk-ack", transferId: "one", bytes: -1 })), null)
-  assert.equal(transfer.parseTransferMessage(JSON.stringify({ v: 1, type: "file-response", transferId: "one", accepted: "yes" })), null)
+  assert.equal(transfer.parseTransferMessage(JSON.stringify({ v: 2, type: "chunk-ack", transferId: "one", bytes: -1 })), null)
+  assert.equal(transfer.parseTransferMessage(JSON.stringify({ v: 2, type: "file-response", transferId: "one", accepted: "yes" })), null)
 })
 
 test("Open Relay credentials use the documented one-hour REST HMAC format", async () => {
@@ -346,26 +463,137 @@ test("transfer integration bypasses the generic 25 MB tool pipeline", () => {
   assert.match(hook, /getConnectionPath/)
 })
 
+test("wrong transfer codes and legacy handshakes cannot establish a session", async () => {
+  const wrongCode = createTransferHookHarness()
+  const wrongConnection = await wrongCode.openRoom()
+  await wrongCode.sendRemoteHello(wrongConnection, OTHER_ROOM)
+  await waitFor(() => wrongCode.render().status === "error", "A wrong code was not rejected")
+  assert.match(wrongCode.api.error, /code could not be verified/)
+  assert.equal(wrongConnection.open, false)
+  wrongCode.cleanup()
+
+  const legacy = createTransferHookHarness()
+  const legacyConnection = await legacy.openRoom()
+  legacyConnection.emit("data", JSON.stringify({
+    v: 1,
+    type: "session-hello",
+    role: "send",
+    deviceName: "Legacy device",
+  }))
+  await waitFor(() => legacy.render().status === "error", "A legacy handshake was not rejected")
+  assert.match(legacy.api.error, /unsupported|malformed/)
+  assert.equal(legacyConnection.open, false)
+  legacy.cleanup()
+})
+
+test("an unauthenticated connection cannot destroy the host room", async () => {
+  const harness = createTransferHookHarness()
+  const rejectedConnection = await harness.openHost()
+  await harness.sendRemoteHello(rejectedConnection, OTHER_ROOM)
+  await waitFor(
+    () => !rejectedConnection.open && harness.render().status === "hosting",
+    "The host room did not survive an unauthenticated connection",
+  )
+  assert.equal(harness.api.roomCode, ROOM)
+
+  const validConnection = await harness.acceptHostConnection()
+  await harness.authenticate(validConnection)
+  assert.equal(harness.render().status, "connected")
+  harness.cleanup()
+})
+
+test("file messages and replayed handshakes are rejected outside the authenticated state", async () => {
+  const preAuth = createTransferHookHarness()
+  const preAuthConnection = await preAuth.openRoom()
+  preAuth.offer(preAuthConnection, FILE_OFFER)
+  await waitFor(() => preAuth.render().status === "error", "A pre-authentication offer was not rejected")
+  assert.match(preAuth.api.error, /before the secure handshake/)
+  assert.equal(preAuthConnection.open, false)
+  preAuth.cleanup()
+
+  const replay = createTransferHookHarness()
+  const replayConnection = await replay.openRoom()
+  const { hello } = await replay.authenticate(replayConnection)
+  replayConnection.emit("data", transfer.serializeTransferMessage(hello))
+  await waitFor(() => replay.render().status === "error", "A replayed handshake was not rejected")
+  assert.match(replay.api.error, /replayed/)
+  replay.cleanup()
+})
+
+test("the sender encrypts queued file chunks before putting them on the data channel", async () => {
+  const harness = createTransferHookHarness()
+  const connection = await harness.openHost()
+  const { key } = await harness.authenticate(connection)
+  assert.equal(harness.api.enqueueFiles([new File(["hello"], "file.txt", { type: "text/plain" })]), "")
+
+  await waitFor(
+    () => harness.controlMessages(connection).some((message) => message.type === "file-offer"),
+    "The authenticated file offer was not sent",
+  )
+  const offer = harness.controlMessages(connection).find((message) => message.type === "file-offer").offer
+  connection.emit("data", transfer.serializeTransferMessage({
+    v: 2,
+    type: "file-response",
+    transferId: offer.transferId,
+    accepted: true,
+  }))
+  await waitFor(() => connection.messages.some((message) => message instanceof ArrayBuffer), "No encrypted chunk was sent")
+  const frame = connection.messages.find((message) => message instanceof ArrayBuffer)
+  assert.equal(new TextDecoder().decode(frame).includes("hello"), false)
+  const decoded = await transfer.decodeTransferChunk(frame, key, 0)
+  assert.equal(decoded.valid, true)
+  assert.equal(new TextDecoder().decode(decoded.data), "hello")
+
+  await waitFor(
+    () => harness.controlMessages(connection).some((message) => message.type === "file-end"),
+    "The sender did not finish the file",
+  )
+  connection.emit("data", transfer.serializeTransferMessage({ v: 2, type: "file-complete", transferId: offer.transferId }))
+  await waitFor(() => harness.render().outbound[0]?.status === "complete", "The sender did not record completion")
+  harness.cleanup()
+})
+
+test("tampered authenticated chunks fail the receive without writing a file", async () => {
+  const harness = createTransferHookHarness()
+  const connection = await harness.openRoom()
+  const { key } = await harness.authenticate(connection)
+  harness.offer(connection, FILE_OFFER)
+  await harness.flush()
+  await harness.api.respondToOffer(true)
+
+  const frame = await transfer.encodeTransferChunk(new TextEncoder().encode("hello"), key, 0)
+  new Uint8Array(frame)[frame.byteLength - 1] ^= 1
+  connection.emit("data", frame)
+  await waitFor(() => harness.render().activeReceive?.status === "error", "A tampered chunk was not rejected")
+  assert.match(harness.api.activeReceive.error, /authenticity|sequence/)
+  assert.equal(harness.createdBlobs.length, 0)
+  harness.cleanup()
+})
+
 test("cancelling a receive discards queued chunks without closing the room", async () => {
   const harness = createTransferHookHarness()
   const connection = await harness.openRoom()
+  const { key } = await harness.authenticate(connection)
   harness.offer(connection, { ...FILE_OFFER, size: 10 })
   await harness.flush()
   await harness.api.respondToOffer(true)
 
-  harness.chunk(connection, "hello")
+  await harness.chunk(connection, "hello", key, 0)
+  await harness.flush()
   harness.api.cancelTransfer(FILE_OFFER.transferId)
-  harness.chunk(connection, "world")
+  await harness.chunk(connection, "world", key, 1)
+  await harness.flush()
   harness.end(connection, FILE_OFFER.transferId)
   await harness.flush()
 
-  assert.equal(connection.open, true)
-  assert.equal(connection.messages.some((message) => JSON.parse(message).type === "session-end"), false)
+  const afterCancel = harness.render()
+  assert.equal(connection.open, true, afterCancel.error)
+  assert.equal(harness.controlMessages(connection).some((message) => message.type === "session-end"), false)
 
   harness.offer(connection, { ...FILE_OFFER, transferId: "two" })
   await harness.flush()
   await harness.api.respondToOffer(true)
-  harness.chunk(connection, "fresh")
+  await harness.chunk(connection, "fresh", key, 2)
   harness.end(connection, "two")
   await harness.flush()
 
@@ -378,19 +606,29 @@ test("cancelling a receive discards queued chunks without closing the room", asy
 test("queued chunks from a previous room cannot write into a new receive", async () => {
   const harness = createTransferHookHarness()
   const oldConnection = await harness.openRoom()
+  const oldAuth = await harness.authenticate(oldConnection)
   harness.offer(oldConnection, FILE_OFFER)
   await harness.flush()
   await harness.api.respondToOffer(true)
-  harness.chunk(oldConnection, "stale")
+  await harness.chunk(oldConnection, "stale", oldAuth.key, 0)
   harness.api.leaveRoom()
 
-  const newConnection = await harness.openRoom("KLMNPQRSTU")
+  const newConnection = await harness.openRoom(OTHER_ROOM)
+  const newAuth = await harness.authenticate(newConnection, OTHER_ROOM)
   harness.offer(newConnection, { ...FILE_OFFER, transferId: "new-room-file" })
   await harness.flush()
   await harness.api.respondToOffer(true)
-  harness.chunk(newConnection, "fresh")
+  await harness.chunk(newConnection, "fresh", newAuth.key, 0)
   harness.end(newConnection, "new-room-file")
-  await harness.flush()
+  await waitFor(
+    () => harness.render().received.length === 1,
+    () => `The new room did not finish: ${JSON.stringify({
+      error: harness.render().error,
+      status: harness.render().status,
+      active: harness.render().activeReceive,
+      incoming: harness.render().incomingOffer,
+    })}`,
+  )
 
   const latest = harness.render()
   assert.equal(latest.received.length, 1)
@@ -411,12 +649,14 @@ test("a stale accept preparation cannot install a receiver in a new room", async
   })
 
   const oldConnection = await harness.openRoom()
+  await harness.authenticate(oldConnection)
   harness.offer(oldConnection, FILE_OFFER)
   await harness.flush()
   const staleAccept = harness.api.respondToOffer(true)
   harness.api.leaveRoom()
 
-  const newConnection = await harness.openRoom("KLMNPQRSTU")
+  const newConnection = await harness.openRoom(OTHER_ROOM)
+  const newAuth = await harness.authenticate(newConnection, OTHER_ROOM)
   harness.offer(newConnection, { ...FILE_OFFER, transferId: "new-room-file" })
   await harness.flush()
   await harness.api.respondToOffer(true)
@@ -429,7 +669,7 @@ test("a stale accept preparation cannot install a receiver in a new room", async
     return parsed.type === "file-response" && parsed.transferId === FILE_OFFER.transferId
   }), false)
 
-  harness.chunk(newConnection, "fresh")
+  await harness.chunk(newConnection, "fresh", newAuth.key, 0)
   harness.end(newConnection, "new-room-file")
   await harness.flush()
   assert.equal(await harness.createdBlobs[0].text(), "fresh")

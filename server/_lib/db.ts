@@ -212,7 +212,7 @@ export function cors(req: IncomingMessage, res: ServerResponse) {
   res.setHeader("Access-Control-Allow-Methods", "GET,OPTIONS,POST,PUT,DELETE")
   res.setHeader(
     "Access-Control-Allow-Headers",
-    "Content-Type, Authorization, X-Requested-With",
+    "Content-Type, Authorization, X-Requested-With, X-Visit-Token",
   )
   res.setHeader("Access-Control-Allow-Credentials", "false")
   const origin = req.headers.origin

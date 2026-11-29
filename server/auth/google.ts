@@ -54,8 +54,8 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           ? profile.picture.slice(0, 2048)
           : null
       await queryAuthoritative(
-        `insert into users (id, email, name, avatar, google_sub, provider, role, subscription_tier, pro_status)
-         values ($1, $2, $3, $4, $5, 'google', 'user', 'standard', 'none')
+        `insert into users (id, email, name, avatar, google_sub, provider, role, subscription_tier, pro_status, email_verified_at)
+         values ($1, $2, $3, $4, $5, 'google', 'user', 'standard', 'none', now())
          on conflict (email) do nothing`,
         [id, email, name || email.split("@")[0], avatar, googleSub],
       )
@@ -73,6 +73,14 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     }
     if (!user.google_sub) {
       await queryAuthoritative(`update users set google_sub = $2, updated_at = now() where id = $1`, [user.id, googleSub])
+    }
+    // Google only returns verified addresses, so a successful exchange is proof
+    // of ownership for any account that predates the verification column.
+    if (!user.email_verified) {
+      await queryAuthoritative(
+        `update users set email_verified_at = coalesce(email_verified_at, now()), updated_at = now() where id = $1`,
+        [user.id],
+      )
     }
 
     await queryAuthoritative(`update users set last_login_at = now() where id = $1`, [user.id])
@@ -93,6 +101,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         subscriptionTier: user.subscription_tier,
         proStatus: user.pro_status,
         unlockedTools: user.unlocked_tools,
+        emailVerified: true,
       },
     })
   } catch (err) {

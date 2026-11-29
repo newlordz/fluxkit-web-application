@@ -75,6 +75,18 @@ export async function requirePaidAccess(
     return null
   }
 
+  // A throwaway sign-up costs nothing to make, so provider spend is only
+  // attributed to an account that proved it owns its inbox.
+  if (user.role !== "admin" && user.email_verified !== true) {
+    json(res, 403, {
+      ok: false,
+      error:
+        "Verify your email address before using cloud processing. Open Workspace settings to enter the code, or resend it. The built-in engine still works.",
+      code: "email_verification_required",
+    })
+    return null
+  }
+
   if (toolId && !(await requireToolAccess(user, res, toolId))) return null
 
   if (await isProviderOutOfQuota(provider)) {

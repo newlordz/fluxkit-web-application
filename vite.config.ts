@@ -5,7 +5,7 @@ import path from "node:path"
 import fs from "node:fs"
 
 import siteConfiguration from "./.figma/make/site.json" with { type: "json" }
-import { sitemapUrls } from "./src/seo"
+import { sitemapUrls } from "./src/seo.ts"
 
 // Vite config — https://vitejs.dev/config/
 export default defineConfig(({ mode }) => {

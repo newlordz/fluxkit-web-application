@@ -5,6 +5,13 @@ const path = require("node:path")
 const vm = require("node:vm")
 const ts = require("typescript")
 
+const RESET_SECRET = "account-security-test-reset-secret"
+process.env.PASSWORD_RESET_SECRET = RESET_SECRET
+
+function resetCodeHash(code, salt) {
+  return `hmac-sha256$${require("node:crypto").createHmac("sha256", RESET_SECRET).update(`${salt}:${code}`).digest("hex")}`
+}
+
 function loadModule(relPath, stubs = {}, extraGlobals = {}) {
   const fullPath = path.resolve(relPath)
   const stubPaths = new Map(
@@ -150,6 +157,67 @@ test("failed logins lock the account without issuing a session", async () => {
   assert.ok(statements.every((sql) => !sql.includes("insert into sessions")))
 })
 
+test("current-password verification accepts scrypt and throttles failed attempts", async () => {
+  const password = "CurrentPassword2026!"
+  const state = {
+    password_salt: authHarness({}).generateSalt(),
+    password_hash: null,
+    failed_attempts: 0,
+    locked_until: null,
+  }
+  state.password_hash = await authHarness({}).hashPasswordScrypt(password, state.password_salt)
+  const auth = authHarness({
+    transact: async (fn) => fn(async (sql) => {
+      if (sql.includes("from users where id = $1 for update")) return [state]
+      if (sql.includes("failed_attempts = case")) state.failed_attempts++
+      if (sql.includes("set failed_attempts = 0")) state.failed_attempts = 0
+      return []
+    }),
+  })
+
+  assert.equal(await auth.verifyCurrentPassword(ACCOUNT.id, password), true)
+  assert.equal(await auth.verifyCurrentPassword(ACCOUNT.id, "WrongPassword2026!"), false)
+  assert.equal(state.failed_attempts, 1)
+})
+
+test("legacy credentials cannot authenticate or receive a session", async () => {
+  const password = "LegacyPassword2026!"
+  const legacyHash = require("node:crypto").createHash("sha256").update(`salt_legacy:${password}`).digest("hex")
+  const state = {
+    ...ACCOUNT,
+    password_salt: "salt_legacy",
+    password_hash: legacyHash,
+  }
+  const statements = []
+  const auth = authHarness({
+    transact: async (fn) => fn(async (sql) => {
+      statements.push(sql)
+      return sql.includes("for update") ? [state] : []
+    }),
+  })
+
+  assert.equal(await auth.verifyPassword(state, password), false)
+  assert.equal(await auth.verifyCurrentPassword(ACCOUNT.id, password), false)
+  assert.equal((await auth.authenticatePassword(ACCOUNT.email, password)).status, "password_reset_required")
+  assert.ok(statements.every((sql) => !sql.includes("insert into sessions")))
+  assert.ok(statements.every((sql) => !sql.includes("update users set password_salt")))
+})
+
+test("legacy credentials invalidate existing bearer sessions", async () => {
+  let query = ""
+  const auth = authHarness({
+    queryAuthoritative: async (sql) => {
+      query = sql
+      return []
+    },
+  })
+
+  const user = await auth.currentUser({ headers: { authorization: `Bearer ${"c".repeat(64)}` } })
+
+  assert.equal(user, null)
+  assert.match(query, /u\.password_hash is null or u\.password_hash like 'scrypt\$%'/)
+})
+
 test("reset issuance serializes per account and invalidates every older code", async () => {
   const statements = []
   const auth = authHarness({
@@ -168,6 +236,12 @@ test("reset issuance serializes per account and invalidates every older code", a
   assert.match(statements[2].sql, /insert into password_resets/)
   assert.equal(statements[0].params[0], ACCOUNT.id)
   assert.equal(statements[2].params[0], ACCOUNT.id)
+  assert.match(statements[2].params[3], /^hmac-sha256\$[a-f0-9]{64}$/)
+  assert.equal(statements[2].params[3], resetCodeHash(code, statements[2].params[2]))
+  assert.notEqual(
+    statements[2].params[3],
+    require("node:crypto").createHash("sha256").update(`${statements[2].params[2]}:${code}`).digest("hex"),
+  )
 })
 
 test("a valid reset code changes the password once and revokes all sessions", async () => {
@@ -177,7 +251,7 @@ test("a valid reset code changes the password once and revokes all sessions", as
     id: "rst_1",
     user_id: ACCOUNT.id,
     code_salt: resetSalt,
-    code_hash: authHarness({}).hashPassword(code, resetSalt),
+    code_hash: resetCodeHash(code, resetSalt),
     attempts: 0,
     used_at: null,
   }
@@ -200,6 +274,32 @@ test("a valid reset code changes the password once and revokes all sessions", as
   assert.ok(statements.filter((sql) => sql.includes("update users set password_salt")).length === 1)
 })
 
+test("legacy unkeyed reset-code hashes are rejected", async () => {
+  const code = "123456"
+  const resetSalt = "reset-salt"
+  const reset = {
+    id: "rst_legacy",
+    user_id: ACCOUNT.id,
+    code_salt: resetSalt,
+    code_hash: require("node:crypto").createHash("sha256").update(`${resetSalt}:${code}`).digest("hex"),
+    attempts: 0,
+    used_at: null,
+  }
+  let passwordChanges = 0
+  const auth = authHarness({
+    transact: async (fn) => fn(async (sql) => {
+      if (sql.includes("from password_resets r")) return [reset]
+      if (sql.includes("update users set password_salt")) passwordChanges++
+      return []
+    }),
+  })
+
+  const result = await auth.resetPasswordWithCode(ACCOUNT.email, code, "NewSecurePassword2026!")
+
+  assert.equal(result.ok, false)
+  assert.equal(passwordChanges, 0)
+})
+
 test("a reset code cannot be used after the account's email changes", async () => {
   const code = "123456"
   const resetSalt = "reset-salt"
@@ -207,7 +307,7 @@ test("a reset code cannot be used after the account's email changes", async () =
     id: "rst_1",
     user_id: ACCOUNT.id,
     code_salt: resetSalt,
-    code_hash: authHarness({}).hashPassword(code, resetSalt),
+    code_hash: resetCodeHash(code, resetSalt),
     attempts: 0,
     used_at: null,
   }
@@ -241,7 +341,7 @@ test("an admin email change invalidates reset codes issued to the former address
     "../_lib/db.ts": {
       cors: () => {},
       json: (res, status, payload) => { res.statusCode = status; res.body = payload },
-      readBody: async () => ({ email: "new.admin@example.com" }),
+      readBody: async () => ({ email: "new.admin@example.com", currentPassword: "CurrentPassword2026!" }),
       query: async () => [],
       transact: async (fn) => fn(async (sql, params) => {
         statements.push({ sql, params })
@@ -250,6 +350,11 @@ test("an admin email change invalidates reset codes issued to the former address
     },
     "../_lib/auth.ts": {
       requireAdmin: async () => ({ ...ACCOUNT, role: "admin" }),
+      verifyCurrentPassword: async (id, password) => {
+        assert.equal(id, ACCOUNT.id)
+        assert.equal(password, "CurrentPassword2026!")
+        return true
+      },
     },
   })
   const res = { statusCode: 200, body: null }
@@ -268,6 +373,61 @@ test("an admin email change invalidates reset codes issued to the former address
   assert.ok(statements.indexOf(resetInvalidation) > statements.indexOf(emailUpdate))
 })
 
+test("an administrator email change without a valid current password makes no writes", async () => {
+  for (const currentPassword of ["", "WrongPassword2026!"]) {
+    let verifications = 0
+    let writes = 0
+    const handler = loadModule("server/db/admin.ts", {
+      "../_lib/db.ts": {
+        cors: () => {},
+        json: (res, status, payload) => { res.statusCode = status; res.body = payload },
+        readBody: async () => ({
+          email: "attacker@example.com",
+          currentPassword,
+          toolTiers: { "merge-pdf": "pro" },
+        }),
+        query: async () => { writes++; return [] },
+        transact: async (fn) => fn(async () => { writes++; return [] }),
+      },
+      "../_lib/auth.ts": {
+        requireAdmin: async () => ({ ...ACCOUNT, role: "admin" }),
+        verifyCurrentPassword: async () => { verifications++; return false },
+      },
+    })
+    const res = { statusCode: 200, body: null }
+
+    await handler({ method: "POST" }, res)
+
+    assert.equal(res.statusCode, 401)
+    assert.equal(res.body.code, "current_password_required")
+    assert.equal(verifications, 1)
+    assert.equal(writes, 0)
+  }
+})
+
+test("administrator tool settings do not require password reauthentication", async () => {
+  let verifications = 0
+  const handler = loadModule("server/db/admin.ts", {
+    "../_lib/db.ts": {
+      cors: () => {},
+      json: (res, status, payload) => { res.statusCode = status; res.body = payload },
+      readBody: async () => ({ toolTiers: { "merge-pdf": "pro" } }),
+      query: async () => [],
+      transact: async (fn) => fn(async () => []),
+    },
+    "../_lib/auth.ts": {
+      requireAdmin: async () => ({ ...ACCOUNT, role: "admin" }),
+      verifyCurrentPassword: async () => { verifications++; return false },
+    },
+  })
+  const res = { statusCode: 200, body: null }
+
+  await handler({ method: "POST" }, res)
+
+  assert.equal(res.statusCode, 200)
+  assert.equal(verifications, 0)
+})
+
 test("auth throttling prunes old buckets and never stores raw IPs or emails", async () => {
   let query = ""
   let params = []
@@ -279,7 +439,7 @@ test("auth throttling prunes old buckets and never stores raw IPs or emails", as
     },
   })
   const req = {
-    headers: { "x-forwarded-for": "203.0.113.42" },
+    headers: { "x-forwarded-for": "198.51.100.1" },
     socket: { remoteAddress: "203.0.113.42" },
   }
   assert.deepEqual(JSON.parse(JSON.stringify(await auth.consumeAuthRateLimit(req, "login", 30, 900, ACCOUNT.email))), {
@@ -291,6 +451,19 @@ test("auth throttling prunes old buckets and never stores raw IPs or emails", as
   assert.match(params[0], /^[a-f0-9]{64}$/)
   assert.ok(!JSON.stringify(params).includes(ACCOUNT.email))
   assert.ok(!JSON.stringify(params).includes("203.0.113.42"))
+
+  const firstBucket = params[0]
+  req.headers["x-forwarded-for"] = "198.51.100.2"
+  await auth.consumeAuthRateLimit(req, "login", 30, 900, ACCOUNT.email)
+  assert.equal(params[0], firstBucket, "rotating an untrusted forwarded header cannot create a new bucket")
+
+  req.headers["x-vercel-forwarded-for"] = "198.51.100.9"
+  req.socket.remoteAddress = "192.0.2.7"
+  await auth.consumeAuthRateLimit(req, "login", 30, 900, ACCOUNT.email)
+  assert.equal(params[0], firstBucket, "a new address from a VPN cannot create a new account bucket")
+
+  await auth.consumeAuthRateLimit(req, "login", 30, 900)
+  assert.notEqual(params[0], firstBucket, "callers without an account still bucket by address")
 })
 
 test("auth dispatch returns 429 with Retry-After and fails closed on limiter errors", async () => {
@@ -325,6 +498,55 @@ test("auth dispatch returns 429 with Retry-After and fails closed on limiter err
   await handler({ method: "POST", url: "/?action=login" }, res)
   assert.equal(res.statusCode, 503)
   assert.equal(routeCalls.length, 0)
+})
+
+test("auth dispatch counts attempts per account as well as per address", async () => {
+  const calls = []
+  const routeCalls = []
+  const noop = async () => {
+    routeCalls.push(true)
+  }
+  const stubs = {
+    "../server/_lib/db.ts": {
+      cors: () => {},
+      json: (res, status, payload) => {
+        res.statusCode = status
+        res.end(JSON.stringify(payload))
+      },
+      readBody: async (req) => req.body ?? null,
+    },
+    "../server/_lib/auth.ts": {
+      consumeAuthRateLimit: async (...args) => {
+        calls.push(args)
+        return { allowed: true, retryAfterSeconds: 1 }
+      },
+    },
+    "../server/auth/google.ts": { default: noop },
+    "../server/auth/login.ts": { default: noop },
+    "../server/auth/password.ts": { default: noop },
+    "../server/auth/register.ts": { default: noop },
+    "../server/auth/reset-confirm.ts": { default: noop },
+    "../server/auth/reset-request.ts": { default: noop },
+    "../server/auth/session.ts": { default: noop },
+  }
+  const handler = loadModule("api/auth.ts", stubs)
+  const res = response()
+  await handler(
+    { method: "POST", url: "/?action=login", headers: {}, body: { email: "Someone@Example.com " } },
+    res,
+  )
+
+  assert.equal(routeCalls.length, 1)
+  assert.equal(calls.length, 2, "one address bucket and one account bucket")
+  assert.equal(calls[0][4], undefined)
+  assert.equal(calls[1][4], "someone@example.com")
+
+  calls.length = 0
+  await handler(
+    { method: "POST", url: "/?action=login", headers: {}, body: { email: "Some.One+Tag@GoogleMail.com" } },
+    response(),
+  )
+  assert.equal(calls[1][4], "someone@googlemail.com", "tags and Google dots share one bucket")
 })
 
 test("CORS trusts only this deployment and the product origin", () => {

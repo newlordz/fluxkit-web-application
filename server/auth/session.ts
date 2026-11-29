@@ -27,6 +27,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         subscriptionTier: user.subscription_tier,
         proStatus: user.pro_status,
         unlockedTools: user.unlocked_tools,
+        emailVerified: user.email_verified === true,
       },
     })
   } catch (err) {

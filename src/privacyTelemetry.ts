@@ -15,9 +15,11 @@ const configured =
 const enabled = configured !== "false"
 
 let visitId = ""
+let visitToken = ""
 let sequence = 0
 let transportQueue: Promise<unknown> = Promise.resolve()
 const recorded = new Set<string>()
+const visitTokenPattern = /^v1\.[0-9a-f-]{36}\.\d{8}\.[A-Za-z0-9_-]+$/i
 
 function createVisitId(): string {
   if (typeof globalThis.crypto?.getRandomValues !== "function") return ""
@@ -34,27 +36,58 @@ function currentVisitId(): string {
   return visitId
 }
 
+async function sendTelemetry(path: string, payload: unknown, token = ""): Promise<Response> {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 4000)
+  try {
+    return await fetch(path, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { "X-Visit-Token": token } : {}),
+      },
+      body: JSON.stringify(payload),
+      credentials: "omit",
+      cache: "no-store",
+      keepalive: true,
+      referrerPolicy: "no-referrer",
+      signal: controller.signal,
+    })
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
+async function ensureVisitToken(): Promise<boolean> {
+  if (visitToken) return true
+  const id = currentVisitId()
+  if (!id) return false
+  try {
+    const response = await sendTelemetry("/api/db/insights", { action: "visit", visitId: id })
+    if (!response.ok) return false
+    const data = await response.json()
+    if (typeof data?.visitToken !== "string" || !visitTokenPattern.test(data.visitToken)) return false
+    visitToken = data.visitToken
+    return true
+  } catch {
+    return false
+  }
+}
+
 function post(path: string, payload: FunnelPayload | FeedbackPayload): Promise<boolean> {
   const request = transportQueue.then(async () => {
     if (!enabled || typeof fetch !== "function" || !currentVisitId()) return false
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 4000)
+    if (!(await ensureVisitToken())) return false
     try {
-      const response = await fetch(path, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        credentials: "omit",
-        cache: "no-store",
-        keepalive: true,
-        referrerPolicy: "no-referrer",
-        signal: controller.signal,
-      })
+      let response = await sendTelemetry(path, payload, visitToken)
+      if (response.status === 401) {
+        visitToken = ""
+        if (!(await ensureVisitToken())) return false
+        response = await sendTelemetry(path, payload, visitToken)
+      }
       return response.ok
     } catch {
       return false
-    } finally {
-      clearTimeout(timeout)
     }
   })
   transportQueue = request.catch(() => false)

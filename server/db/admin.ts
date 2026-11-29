@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http"
 import { cors, json, query, readBody, transact } from "../_lib/db.ts"
-import { requireAdmin } from "../_lib/auth.ts"
+import { requireAdmin, verifyCurrentPassword } from "../_lib/auth.ts"
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   cors(req, res)
@@ -50,8 +50,26 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       const actor = await requireAdmin(req)
       if (!actor) return json(res, 403, { ok: false, error: "Administrator sign-in required" })
 
-      const body = await readBody(req)
+      const body = await readBody(req, 16 * 1024)
       if (!body) return json(res, 400, { ok: false, error: "Invalid payload: request body required" })
+
+      const requestedEmail = body.email === undefined ? null : String(body.email).trim().toLowerCase()
+      if (
+        requestedEmail !== null &&
+        (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(requestedEmail) || requestedEmail.length > 254)
+      ) {
+        return json(res, 400, { ok: false, error: "Please enter a valid administrator email address." })
+      }
+      if (requestedEmail && requestedEmail !== actor.email.toLowerCase()) {
+        const currentPassword = typeof body.currentPassword === "string" ? body.currentPassword : ""
+        if (!(await verifyCurrentPassword(actor.id, currentPassword))) {
+          return json(res, 401, {
+            ok: false,
+            code: "current_password_required",
+            error: "Current password is incorrect or the account is temporarily locked.",
+          })
+        }
+      }
 
       const now = new Date().toISOString()
 
@@ -91,7 +109,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
                    name = coalesce($3, name),
                    updated_at = now()
              where id = $1`,
-            [actor.id, body.email ? String(body.email).trim().toLowerCase() : null, body.name ? String(body.name) : null],
+            [actor.id, requestedEmail, body.name ? String(body.name) : null],
           )
           await sql(
             `update password_resets set used_at = now()

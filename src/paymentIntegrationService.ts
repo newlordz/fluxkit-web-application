@@ -174,12 +174,31 @@ function getStorage(): Storage | null {
 
 const STORED_SECRET = "••••••••"
 
+// The server only ever sends a mask such as "sk_test_••••••••abcd". Treating it
+// as a value would both hide nothing on reveal and overwrite the stored key on
+// the next save, so it is only ever used as a placeholder.
+function isMaskedSecret(value: string | undefined | null): boolean {
+  return typeof value === "string" && value.includes("•")
+}
+
 function sanitizeGateway(gateway: PaymentGatewayConfig): PaymentGatewayConfig {
   return {
     ...gateway,
-    secretKey: gateway.secretKey ? STORED_SECRET : "",
-    webhookSecret: gateway.webhookSecret ? STORED_SECRET : "",
+
+    secretKey: isMaskedSecret(gateway.secretKey)
+      ? gateway.secretKey
+      : gateway.secretKey
+        ? STORED_SECRET
+        : "",
+
+    webhookSecret: isMaskedSecret(gateway.webhookSecret)
+      ? gateway.webhookSecret
+      : gateway.webhookSecret
+        ? STORED_SECRET
+        : "",
+
     hasSecretKey: gateway.hasSecretKey === true || !!gateway.secretKey,
+
     hasWebhookSecret: gateway.hasWebhookSecret === true || !!gateway.webhookSecret,
   }
 }
@@ -208,9 +227,7 @@ export function getAllGateways(): PaymentGatewayConfig[] {
       return match ? { ...def, ...match } : def
     })
 
-    const sanitized = merged.map(sanitizeGateway)
-    storage.setItem(STORAGE_KEY, JSON.stringify(sanitized))
-    return sanitized
+    return merged.map(sanitizeGateway)
   } catch {
     return DEFAULT_GATEWAYS
   }
@@ -238,12 +255,14 @@ export function saveGateway(config: PaymentGatewayConfig): void {
   }
 
   if (typeof fetch !== "undefined") {
+    // Only the edited gateway travels, so a stale local copy can never clear a
+    // different provider's stored keys.
     fetch("/api/db/gateways", {
       method: "POST",
 
       headers: authHeaders({ "Content-Type": "application/json" }),
 
-      body: JSON.stringify({ gateways: updated }),
+      body: JSON.stringify({ gateways: [config] }),
     }).catch(() => null)
   }
 }
@@ -375,7 +394,9 @@ export async function testGatewayConnection(
           headers: authHeaders({ "Content-Type": "application/json" }),
 
           body: JSON.stringify({
-            ...(gateway.secretKey !== STORED_SECRET ? { secretKey: gateway.secretKey } : {}),
+            ...(gateway.secretKey && !isMaskedSecret(gateway.secretKey)
+              ? { secretKey: gateway.secretKey }
+              : {}),
 
             publicKey: gateway.publicKey,
           }),

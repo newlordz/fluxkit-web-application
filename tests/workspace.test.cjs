@@ -14,7 +14,7 @@ function sourceLoader(hash = "overview", pathname = "/") {
   function load(name) {
     const full = path.resolve("src", name)
     if (cache.has(full)) return cache.get(full)
-    const filename = fs.existsSync(full + ".tsx") ? full + ".tsx" : full + ".ts"
+    const filename = fs.existsSync(full) ? full : fs.existsSync(full + ".tsx") ? full + ".tsx" : full + ".ts"
     const exports = {}
     cache.set(full, exports)
     const code = ts.transpileModule(fs.readFileSync(filename, "utf8"), {
@@ -187,4 +187,25 @@ test("clean tool paths initialize the selected tool route", () => {
   const html = renderToStaticMarkup(React.createElement(App))
   assert.match(html, /data-page="merge-pdf"/)
   assert.match(html, /Loading…/)
+})
+
+test("responsive navigation keeps the drawer and mobile state on one breakpoint", () => {
+  const app = fs.readFileSync(path.resolve("src/App.tsx"), "utf8")
+  const css = fs.readFileSync(path.resolve("src/index.css"), "utf8")
+  const drawerStart = css.lastIndexOf("@media (max-width: 960px)")
+  const narrowStart = css.lastIndexOf("@media (max-width: 480px)")
+  const drawerRules = css.slice(drawerStart, narrowStart)
+  const narrowRules = css.slice(narrowStart)
+
+  assert.match(app, /matchMedia\("\(max-width: 960px\)"\)/)
+  assert.match(drawerRules, /\.sidebar,\s*\.is-collapsed \.sidebar\s*\{[^}]*transform: translateX\(-100%\)/)
+  assert.match(drawerRules, /\.sidebar\.mobile-open\s*\{[^}]*transform: translateX\(0\)/)
+  assert.match(drawerRules, /\.main-shell,\s*\.is-collapsed \.main-shell\s*\{[^}]*margin-left: 0/)
+  assert.match(drawerRules, /\.mobile-menu\s*\{[^}]*display: flex/)
+  assert.match(drawerRules, /\.top-actions\s*\{[^}]*flex: 0 0 auto/)
+  assert.match(drawerRules, /\.popover\s*\{[^}]*right: 0/)
+  assert.match(narrowRules, /\.currency-header-switch button > span:first-child\s*\{[^}]*display: none/)
+  assert.match(app, /if \(event\.key === "Escape"\)/)
+  assert.equal((app.match(/const trapFocus =/g) || []).length, 1)
+  assert.doesNotMatch(app, /const trap = \(event: KeyboardEvent\)/)
 })

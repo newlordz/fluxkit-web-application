@@ -29,6 +29,7 @@ import {
 } from "./imageTableReconstruction"
 
 import QRCodeStudioModal, {
+  hasSavedQrDesign,
   type QRCodeStudioModalHandle,
 } from "./QRCodeStudioModal"
 
@@ -201,13 +202,13 @@ import {
   type PipelineMetricsResult,
   saveSessionDocument,
   getSessionDocuments,
+  refreshSessionDocuments,
   deleteSessionDocument,
   clearSessionDocuments,
   filterDocuments,
   getSampleDocuments,
   reloadSampleDocuments,
   isDatabaseSupported,
-  isDatabaseInitialized,
   markDatabaseInitialized,
   dbSaveDocument,
   dbGetAllDocuments,
@@ -215,6 +216,7 @@ import {
   dbDeleteDocument,
   dbClearAllDocuments,
   dbGetStorageStats,
+  getDocumentScope,
   formatByteSize,
   type DatabaseStats,
   createMeetingState,
@@ -832,6 +834,33 @@ function safeFormatByteSize(bytes: number): string {
  * Tools whose service layer asks the cloud pool for an engine when a session exists.
  * Anything else always runs in the tab, so the privacy copy can be stated flatly.
  */
+const BATCH_QR_STYLE_KEY = "masterfilepro-qr-batch-style-v1"
+
+function readStoredBatchQrStyle(): {
+  dark: string
+  light: string
+  ecl: "L" | "M" | "Q" | "H"
+} {
+  const fallback = { dark: "#17152c", light: "#ffffff", ecl: "M" as const }
+  try {
+    if (typeof localStorage === "undefined") return fallback
+    const raw = localStorage.getItem(BATCH_QR_STYLE_KEY)
+    if (!raw) return fallback
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== "object") return fallback
+    const ecl = ["L", "M", "Q", "H"].includes(parsed.ecl)
+      ? (parsed.ecl as "L" | "M" | "Q" | "H")
+      : fallback.ecl
+    return {
+      dark: typeof parsed.dark === "string" ? parsed.dark : fallback.dark,
+      light: typeof parsed.light === "string" ? parsed.light : fallback.light,
+      ecl,
+    }
+  } catch {
+    return fallback
+  }
+}
+
 const CLOUD_ROUTED_TOOLS = new Set([
   "compress",
   "convert",
@@ -926,6 +955,19 @@ export default function ToolPage({
   const [qr, setQr] = useState("")
 
   const qrStudioRef = useRef<QRCodeStudioModalHandle | null>(null)
+
+  // Keep generated codes in the saved studio design; fall back to the plain
+  // generator when the user has never applied one.
+  async function renderStyledQr(payload: string, fallback: string) {
+    if (hasSavedQrDesign() && qrStudioRef.current) {
+      try {
+        return await qrStudioRef.current.renderValue(payload)
+      } catch {
+        return fallback
+      }
+    }
+    return fallback
+  }
 
   const [showQRStudio, setShowQRStudio] = useState(false)
 
@@ -1110,54 +1152,73 @@ export default function ToolPage({
 
   async function handleImageTableExport(table: ImageTable) {
     if (!imageTableRun) return
+    const scope = getDocumentScope()
     setImageTableExporting(true)
     try {
       const { exportImageTableToXlsx } = await import("./imageTableService")
+      if (getDocumentScope() !== scope) return
       const output = await exportImageTableToXlsx(
         table,
         imageTableRun.sourceFile.name,
       )
+      if (getDocumentScope() !== scope) return
       handleDownload(output)
       onComplete(tool.name)
     } finally {
-      setImageTableExporting(false)
+      if (getDocumentScope() === scope) setImageTableExporting(false)
     }
   }
 
   async function handleImageTableCloud() {
     if (!imageTableRun || !currentUser) return
+    const scope = getDocumentScope()
     const sourceFile = imageTableRun.sourceFile
+    const controller = new AbortController()
+    const abort = () => controller.abort()
+    window.addEventListener("masterfilepro-auth-change", abort, { once: true })
     setImageTableCloudBusy(true)
     setImageTableCloudError("")
     try {
       const { extractImageTableWithCloud } = await import("./imageTableService")
+      if (getDocumentScope() !== scope) return
       const run = await extractImageTableWithCloud(sourceFile, {
-        onProgress: (stage) =>
-          setPipelineStep({ current: 1, total: 3, label: stage }),
+        signal: controller.signal,
+        onProgress: (stage) => {
+          if (getDocumentScope() === scope) {
+            setPipelineStep({ current: 1, total: 3, label: stage })
+          }
+        },
       })
+      if (getDocumentScope() !== scope) return
       setImageTableRun((current) =>
         current?.sourceFile === sourceFile ? { ...current, ...run } : current,
       )
       notify("Cloud-assisted table is ready. Review the cells before exporting.", "success")
     } catch (error) {
+      if (getDocumentScope() !== scope) return
       setImageTableCloudError(
         error instanceof Error
           ? error.message
           : "Cloud extraction failed. Your local result is still available.",
       )
     } finally {
-      setImageTableCloudBusy(false)
-      setPipelineStep(null)
+      window.removeEventListener("masterfilepro-auth-change", abort)
+      if (getDocumentScope() === scope) {
+        setImageTableCloudBusy(false)
+        setPipelineStep(null)
+      }
     }
   }
 
   const handleDownloadAsZip = async (res: OutputResult) => {
+    const scope = getDocumentScope()
     try {
       setIsZipping(true)
 
       const zipRes = await zipFiles([{ name: res.name, data: res.blob }], {
         archiveName: `${res.name.replace(/\.[^/.]+$/, "")}.zip`,
       })
+      if (getDocumentScope() !== scope) return
 
       trackToolEvent("download_started", tool.id)
       download(zipRes)
@@ -1166,9 +1227,11 @@ export default function ToolPage({
         `"${zipRes.name}" ZIP download started. Check your Downloads folder.`,
       )
     } catch (err: any) {
-      notify(err?.message || "Failed to package as ZIP.", "error")
+      if (getDocumentScope() === scope) {
+        notify(err?.message || "Failed to package as ZIP.", "error")
+      }
     } finally {
-      setIsZipping(false)
+      if (getDocumentScope() === scope) setIsZipping(false)
     }
   }
 
@@ -1328,6 +1391,12 @@ export default function ToolPage({
   // QR & Sharing tools state
   const [vcardWebsite, setVcardWebsite] = useState("")
   const [vcardAddress, setVcardAddress] = useState("")
+  const [batchQrStyle] = useState(() => readStoredBatchQrStyle())
+  const [batchQrDark, setBatchQrDark] = useState(batchQrStyle.dark)
+  const [batchQrLight, setBatchQrLight] = useState(batchQrStyle.light)
+  const [batchQrEcl, setBatchQrEcl] = useState<"L" | "M" | "Q" | "H">(
+    batchQrStyle.ecl,
+  )
   const [qrCamActive, setQrCamActive] = useState(false)
   const qrVideoRef = useRef<HTMLVideoElement | null>(null)
   const qrStreamRef = useRef<MediaStream | null>(null)
@@ -1348,6 +1417,23 @@ export default function ToolPage({
       }
     }
   }, [tool.id])
+
+  // Keep the batch styling chosen on the QR batch tool for the next visit.
+  useEffect(() => {
+    if (tool.id !== "qr-batch") return
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(
+          BATCH_QR_STYLE_KEY,
+          JSON.stringify({
+            dark: batchQrDark,
+            light: batchQrLight,
+            ecl: batchQrEcl,
+          }),
+        )
+      }
+    } catch {}
+  }, [tool.id, batchQrDark, batchQrLight, batchQrEcl])
 
   // Auto-load visual state when PDF changes for organize-pdf, redact-pdf, metadata-pdf
   useEffect(() => {
@@ -1628,6 +1714,40 @@ export default function ToolPage({
 
   const [showClearConfirm, setShowClearConfirm] = useState(false)
 
+  useEffect(() => {
+    if (typeof window === "undefined") return
+
+    const refreshDocuments = () => {
+      jobGenerationRef.current += 1
+      jobControllerRef.current?.abort()
+      jobControllerRef.current = null
+      setStatus("idle")
+      setJobCancellable(false)
+
+      const scope = getDocumentScope()
+      setSessionDocs(getSessionDocuments())
+      setPreviewDoc(null)
+      setDeleteConfirmDoc(null)
+      setDbStats(null)
+      if (isDatabaseSupported()) {
+        void refreshSessionDocuments()
+          .then((docs) => {
+            if (getDocumentScope() === scope) setSessionDocs(docs)
+          })
+          .catch(() => {})
+        void dbGetStorageStats()
+          .then((stats) => {
+            if (getDocumentScope() === scope) setDbStats(stats)
+          })
+          .catch(() => {})
+      }
+    }
+
+    window.addEventListener("masterfilepro-auth-change", refreshDocuments)
+    return () =>
+      window.removeEventListener("masterfilepro-auth-change", refreshDocuments)
+  }, [])
+
   // Hydrate documents and storage stats from persistent IndexedDB database on mount
 
   useEffect(() => {
@@ -1671,37 +1791,20 @@ export default function ToolPage({
     if (
       tool.id === "documents" &&
       typeof window !== "undefined" &&
-      typeof isDatabaseSupported === "function" &&
-      isDatabaseSupported() &&
-      typeof dbGetAllDocuments === "function"
+      isDatabaseSupported()
     ) {
-      dbGetAllDocuments()
-
+      const scope = getDocumentScope()
+      void refreshSessionDocuments()
         .then((docs) => {
-          if (Array.isArray(docs)) {
-            if (docs.length > 0) {
-              setSessionDocs(docs)
-            } else if (typeof isDatabaseInitialized === "function") {
-              isDatabaseInitialized().then((init) => {
-                if (init) {
-                  setSessionDocs([])
-                }
-              })
-            }
-          }
+          if (getDocumentScope() === scope) setSessionDocs(docs)
         })
-
         .catch(() => {})
 
-      if (typeof dbGetStorageStats === "function") {
-        dbGetStorageStats()
-
-          .then((stats) => {
-            setDbStats(stats)
-          })
-
-          .catch(() => {})
-      }
+      void dbGetStorageStats()
+        .then((stats) => {
+          if (getDocumentScope() === scope) setDbStats(stats)
+        })
+        .catch(() => {})
     }
   }, [tool.id])
 
@@ -2605,7 +2708,8 @@ export default function ToolPage({
         setRawQrPayload(content)
 
         if (typeof generateQR === "function") {
-          setQr(await generateQR(content))
+          const plainQr = await generateQR(content)
+          setQr(await renderStyledQr(content, plainQr))
         }
       }
       // 2. Core PDF operations
@@ -2717,7 +2821,7 @@ export default function ToolPage({
           address: vcardAddress,
         })
         setRawQrPayload(res.payload)
-        setQr(res.qrDataUrl)
+        setQr(await renderStyledQr(res.payload, res.qrDataUrl))
         setResult(res.result)
       } else if (tool.id === "qr-event") {
         const res = await generateEventQR({
@@ -2728,10 +2832,16 @@ export default function ToolPage({
           description: extra,
         })
         setRawQrPayload(res.payload)
-        setQr(res.qrDataUrl)
+        setQr(await renderStyledQr(res.payload, res.qrDataUrl))
         setResult(res.result)
       } else if (tool.id === "qr-batch") {
-        setResult(await generateBatchQRs(value))
+        setResult(
+          await generateBatchQRs(value, {
+            dark: batchQrDark,
+            light: batchQrLight,
+            errorCorrectionLevel: batchQrEcl,
+          }),
+        )
       } else if (tool.id === "text-pdf") {
         if (!value.trim())
           throw new Error("Add some text to create your document.")
@@ -3890,64 +4000,73 @@ export default function ToolPage({
     e: React.ChangeEvent<HTMLInputElement>,
   ) => {
     const fileList = e.target.files
+    const scope = getDocumentScope()
 
     if (!fileList || !fileList.length) return
 
-    for (let i = 0; i < fileList.length; i++) {
-      const file = fileList[i]
+    try {
+      for (let i = 0; i < fileList.length; i++) {
+        if (getDocumentScope() !== scope) return
+        const file = fileList[i]
 
-      if (typeof saveSessionDocument === "function") {
-        const saved = saveSessionDocument({
-          name: file.name,
+        if (typeof saveSessionDocument === "function") {
+          const saved = saveSessionDocument({
+            name: file.name,
 
-          toolSource: "Direct Upload",
+            toolSource: "Direct Upload",
 
-          blob: file,
+            blob: file,
 
-          rawSize: file.size,
-        })
+            rawSize: file.size,
+          })
 
-        if (
-          saved &&
-          typeof isDatabaseSupported === "function" &&
-          isDatabaseSupported() &&
-          typeof dbSaveDocument === "function"
-        ) {
-          await dbSaveDocument(saved)
+          if (
+            saved &&
+            typeof isDatabaseSupported === "function" &&
+            isDatabaseSupported() &&
+            typeof dbSaveDocument === "function"
+          ) {
+            await dbSaveDocument(saved)
+          }
         }
       }
-    }
 
-    if (
-      typeof isDatabaseSupported === "function" &&
-      isDatabaseSupported() &&
-      typeof dbGetAllDocuments === "function"
-    ) {
-      const updated = await dbGetAllDocuments()
+      if (getDocumentScope() !== scope) return
 
-      setSessionDocs(updated)
+      if (
+        typeof isDatabaseSupported === "function" &&
+        isDatabaseSupported() &&
+        typeof dbGetAllDocuments === "function"
+      ) {
+        const updated = await dbGetAllDocuments()
 
-      if (typeof dbGetStorageStats === "function") {
-        const stats = await dbGetStorageStats()
+        if (getDocumentScope() !== scope) return
+        setSessionDocs(updated)
 
-        setDbStats(stats)
+        if (typeof dbGetStorageStats === "function") {
+          const stats = await dbGetStorageStats()
+
+          if (getDocumentScope() !== scope) return
+          setDbStats(stats)
+        }
+      } else if (typeof getSessionDocuments === "function") {
+        setSessionDocs(getSessionDocuments())
       }
-    } else if (typeof getSessionDocuments === "function") {
-      setSessionDocs(getSessionDocuments())
+
+      notify(
+        `Saved ${fileList.length} document${
+          fileList.length > 1 ? "s" : ""
+        } to database.`,
+
+        "success",
+      )
+    } finally {
+      e.target.value = ""
     }
-
-    notify(
-      `Saved ${fileList.length} document${
-        fileList.length > 1 ? "s" : ""
-      } to database.`,
-
-      "success",
-    )
-
-    e.target.value = ""
   }
 
   const handleDeleteDocument = async (docToDelete: SessionDocument) => {
+    const scope = getDocumentScope()
     if (typeof deleteSessionDocument === "function") {
       deleteSessionDocument(docToDelete.id)
     }
@@ -3959,15 +4078,19 @@ export default function ToolPage({
     ) {
       await dbDeleteDocument(docToDelete.id)
 
+      if (getDocumentScope() !== scope) return
+
       if (typeof dbGetAllDocuments === "function") {
         const updated = await dbGetAllDocuments()
 
+        if (getDocumentScope() !== scope) return
         setSessionDocs(updated)
       }
 
       if (typeof dbGetStorageStats === "function") {
         const stats = await dbGetStorageStats()
 
+        if (getDocumentScope() !== scope) return
         setDbStats(stats)
       }
     } else if (typeof getSessionDocuments === "function") {
@@ -3986,6 +4109,7 @@ export default function ToolPage({
   }
 
   const handleClearDatabase = async () => {
+    const scope = getDocumentScope()
     if (typeof clearSessionDocuments === "function") {
       clearSessionDocuments()
     }
@@ -3997,8 +4121,12 @@ export default function ToolPage({
     ) {
       await dbClearAllDocuments()
 
+      if (getDocumentScope() !== scope) return
+
       if (typeof markDatabaseInitialized === "function") {
         await markDatabaseInitialized()
+
+        if (getDocumentScope() !== scope) return
       }
     }
 
@@ -4012,9 +4140,11 @@ export default function ToolPage({
   }
 
   const handleRestoreSamples = async () => {
+    const scope = getDocumentScope()
     if (typeof reloadSampleDocuments === "function") {
       const samples = await reloadSampleDocuments()
 
+      if (getDocumentScope() !== scope) return
       setSessionDocs(samples)
 
       if (
@@ -4024,6 +4154,7 @@ export default function ToolPage({
       ) {
         const stats = await dbGetStorageStats()
 
+        if (getDocumentScope() !== scope) return
         setDbStats(stats)
       }
     } else if (typeof getSampleDocuments === "function") {
@@ -4034,6 +4165,7 @@ export default function ToolPage({
   }
 
   const handleDownloadDoc = async (doc: SessionDocument) => {
+    const scope = getDocumentScope()
     let blob = doc.blob
 
     if (
@@ -4044,6 +4176,7 @@ export default function ToolPage({
     ) {
       const dbDoc = await dbGetDocument(doc.id)
 
+      if (getDocumentScope() !== scope) return
       if (dbDoc?.blob) blob = dbDoc.blob
     }
 
@@ -8285,6 +8418,53 @@ export default function ToolPage({
                 <small style={{ color: "var(--muted)", fontSize: "11.5px" }}>
                   Generates up to 200 PNG QR codes packaged with a manifest.csv inside a ZIP archive.
                 </small>
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "end",
+                    gap: "12px",
+                    padding: "10px 12px",
+                    border: "1px solid var(--border)",
+                    borderRadius: "8px",
+                    background: "var(--surface-hover)",
+                  }}
+                >
+                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: "11.5px", fontWeight: 600 }}>
+                    Dot colour
+                    <input
+                      type="color"
+                      value={batchQrDark}
+                      onChange={(e) => setBatchQrDark(e.target.value)}
+                      style={{ width: 44, height: 30, padding: 2, border: "1px solid var(--border)", borderRadius: 6, background: "transparent" }}
+                    />
+                  </label>
+                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: "11.5px", fontWeight: 600 }}>
+                    Background
+                    <input
+                      type="color"
+                      value={batchQrLight}
+                      onChange={(e) => setBatchQrLight(e.target.value)}
+                      style={{ width: 44, height: 30, padding: 2, border: "1px solid var(--border)", borderRadius: 6, background: "transparent" }}
+                    />
+                  </label>
+                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: "11.5px", fontWeight: 600 }}>
+                    Error correction
+                    <select
+                      value={batchQrEcl}
+                      onChange={(e) => setBatchQrEcl(e.target.value as "L" | "M" | "Q" | "H")}
+                      style={{ height: 30 }}
+                    >
+                      <option value="L">L · smallest</option>
+                      <option value="M">M · standard</option>
+                      <option value="Q">Q · sturdy</option>
+                      <option value="H">H · best</option>
+                    </select>
+                  </label>
+                  <small style={{ color: "var(--muted)", fontSize: "11.5px", maxWidth: 260 }}>
+                    Applies to every code in the ZIP. Use high contrast so phones can scan easily.
+                  </small>
+                </div>
               </div>
             ) : (
               /* 4. File Tools Dropzone & Options */
@@ -8368,7 +8548,7 @@ export default function ToolPage({
                       </strong>
                       <span className="dropzone-feedback-subtitle">
                         {tool.id === "word-to-pdf"
-                          ? "Converted by the Office engine · original fonts and page size preserved"
+                          ? "Uploaded for font-accurate conversion · local fallback available"
                           : currentUser && CLOUD_ROUTED_TOOLS.has(tool.id)
                             ? "Runs in your browser first · a cloud engine may take over the heavy work"
                             : "Processing happens privately in your browser"}
@@ -10024,8 +10204,9 @@ export default function ToolPage({
                         opacity: 0.8,
                       }}
                     >
-                      Your document's own page size, margins and fonts are
-                      kept, exactly as you wrote it in Word.
+                      Uploaded Word files use the Office engine to keep your
+                      page size, margins and fonts. If the cloud is
+                      unavailable, the local PDF uses a simplified layout.
                     </p>
                   ) : (
                     <div
@@ -10084,9 +10265,8 @@ export default function ToolPage({
                           opacity: 0.75,
                         }}
                       >
-                        These options apply to text you paste below. Uploaded
-                        Word files always keep their original fonts and page
-                        size.
+                        These options apply only to text you paste below.
+                        Uploaded Word files use the Office engine instead.
                       </p>
                     </div>
                   ))}
@@ -12258,6 +12438,27 @@ export default function ToolPage({
                       >
                         <Printer size={16} /> A4 Print Preview
                       </button>
+                      {(tool.id === "qr-vcard" || tool.id === "qr-event") && (
+                        <button
+                          type="button"
+                          className="secondary"
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "8px",
+                            padding: "12px 17px",
+                            border: "1px solid var(--border)",
+                            borderRadius: "6px",
+                            background: "var(--surface)",
+                            color: "var(--text)",
+                            fontSize: "12px",
+                            fontWeight: 600,
+                          }}
+                          onClick={() => setShowQRStudio(true)}
+                        >
+                          <Sparkles size={16} /> Customize design
+                        </button>
+                      )}
                       {tool.id === "qr-vcard" && result && (
                         <button
                           type="button"
@@ -13496,7 +13697,7 @@ export default function ToolPage({
       )}
 
       {/* QR Code Full Customization Studio Modal */}
-      {tool.id === "qr" && (
+      {(tool.id === "qr" || tool.id === "qr-vcard" || tool.id === "qr-event") && (
         <QRCodeStudioModal
           ref={qrStudioRef}
           value={rawQrPayload || value.trim() || "https://masterfilepro.com"}

@@ -1,4 +1,4 @@
-import { query } from "./db.ts"
+import { query, queryAuthoritative, transact } from "./db.ts"
 
 // Provider credentials resolve server-side only. A browser-supplied key is never
 // trusted: it would let anyone route usage (and cost) through this project's quota.
@@ -34,23 +34,142 @@ export async function getProviderSecret(
   return value
 }
 
-export async function getAdobeCredentials(): Promise<{ clientId: string; clientSecret: string }> {
+export async function getProviderSecretByKeyId(
+  provider: string,
+  field: "apiKey" | "clientSecret",
+  keyId: string,
+  envNames: string[] = [],
+): Promise<string> {
+  const derived = `${provider.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_${field === "apiKey" ? "API_KEY" : "CLIENT_SECRET"}`
+  for (const name of [...envNames, derived]) {
+    const value = process.env[name] || process.env[`VITE_${name}`]
+    if (value) return value
+  }
+
+  const column = field === "apiKey" ? "api_key_secret" : "client_secret"
+  const rows = await query<{ secret: string | null }>(
+    `select ${column} as secret
+       from api_keys
+      where id = $1 and provider = $2 and enabled
+      limit 1`,
+    [keyId, provider],
+  )
+  return rows[0]?.secret ?? ""
+}
+
+export async function getAdobeCredentials(providerKeyId?: string): Promise<{ clientId: string; clientSecret: string }> {
+  const resolve = (field: "apiKey" | "clientSecret", envNames: string[]) =>
+    providerKeyId
+      ? getProviderSecretByKeyId("adobe", field, providerKeyId, envNames)
+      : getProviderSecret("adobe", field, envNames)
   const [clientId, clientSecret] = await Promise.all([
-    getProviderSecret("adobe", "apiKey", ["ADOBE_CLIENT_ID"]),
-    getProviderSecret("adobe", "clientSecret", ["ADOBE_CLIENT_SECRET"]),
+    resolve("apiKey", ["ADOBE_CLIENT_ID"]),
+    resolve("clientSecret", ["ADOBE_CLIENT_SECRET"]),
   ])
   return { clientId, clientSecret }
 }
 
-export async function getILovePdfCredentials(): Promise<{ publicKey: string; secretKey: string }> {
+export async function getILovePdfCredentials(providerKeyId?: string): Promise<{ publicKey: string; secretKey: string }> {
+  const resolve = (field: "apiKey" | "clientSecret", envNames: string[]) =>
+    providerKeyId
+      ? getProviderSecretByKeyId("ilovepdf", field, providerKeyId, envNames)
+      : getProviderSecret("ilovepdf", field, envNames)
   const [publicKey, secretKey] = await Promise.all([
-    getProviderSecret("ilovepdf", "apiKey", ["ILOVEPDF_PUBLIC_KEY"]),
-    getProviderSecret("ilovepdf", "clientSecret", ["ILOVEPDF_SECRET_KEY"]),
+    resolve("apiKey", ["ILOVEPDF_PUBLIC_KEY"]),
+    resolve("clientSecret", ["ILOVEPDF_SECRET_KEY"]),
   ])
   return { publicKey, secretKey }
 }
 
 export type CallOutcome = "success" | "error"
+
+export type ApiCallReservation =
+  | { ok: true; usageId: string; providerKeyId: string }
+  | { ok: false; reason: "daily_limit"; scope?: "user" | "service" }
+  | { ok: false; reason: "quota_exhausted" | "unavailable" }
+
+/**
+ * Reserve a provider call before any upload leaves the server. The transaction
+ * lock makes the monthly quota and optional visitor cap hold under concurrency.
+ */
+export async function reserveApiCall(
+  provider: string,
+  tool: string,
+  userId: string,
+  options: { since?: Date; dailyLimit?: number; serviceDailyLimit?: number },
+): Promise<ApiCallReservation> {
+  try {
+    return await transact(async (sql) => {
+      await sql(`select pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+        `masterfilepro:api-quota:${provider}`,
+      ])
+
+      const keys = await sql<{ id: string; monthly_quota: number }>(
+        `select id, monthly_quota
+           from api_keys
+          where provider = $1 and enabled
+          order by priority asc
+          limit 1`,
+        [provider],
+      )
+      const key = keys[0]
+      if (!key) return { ok: false, reason: "unavailable" }
+
+      const monthly = await sql<{ used: number }>(
+        `select count(*)::int as used
+           from api_usage
+          where api_key_id = $1 and created_at >= date_trunc('month', now())`,
+        [key.id],
+      )
+      if (key.monthly_quota > 0 && Number(monthly[0]?.used || 0) >= key.monthly_quota) {
+        return { ok: false, reason: "quota_exhausted" }
+      }
+
+      if (options.since && options.dailyLimit) {
+        const daily = await sql<{ used: number }>(
+          `select count(*)::int as used
+             from api_usage
+            where api_key_id = $1 and user_id = $2 and created_at >= $3`,
+          [key.id, userId, options.since],
+        )
+        if (Number(daily[0]?.used || 0) >= options.dailyLimit) {
+          return { ok: false, reason: "daily_limit", scope: "user" }
+        }
+      }
+
+      if (options.since && options.serviceDailyLimit) {
+        const serviceDaily = await sql<{ used: number }>(
+          `select count(*)::int as used
+             from api_usage
+            where api_key_id = $1 and created_at >= $2`,
+          [key.id, options.since],
+        )
+        if (Number(serviceDaily[0]?.used || 0) >= options.serviceDailyLimit) {
+          return { ok: false, reason: "daily_limit", scope: "service" }
+        }
+      }
+
+      const inserted = await sql<{ id: string }>(
+        `insert into api_usage (api_key_id, tool, user_id, status)
+         values ($1, $2, $3, 'error')
+         returning id`,
+        [key.id, tool, userId],
+      )
+      if (!inserted[0]) return { ok: false, reason: "unavailable" }
+      return { ok: true, usageId: String(inserted[0].id), providerKeyId: key.id }
+    })
+  } catch {
+    return { ok: false, reason: "unavailable" }
+  }
+}
+
+export async function completeApiCall(usageId: string, status: CallOutcome): Promise<void> {
+  try {
+    await queryAuthoritative(`update api_usage set status = $2 where id = $1`, [usageId, status])
+  } catch {
+    // The reserved attempt still counts if its final status cannot be written.
+  }
+}
 
 /** Append-only ledger insert; monthly totals derive from this, never from a stored counter. */
 export async function recordApiCall(

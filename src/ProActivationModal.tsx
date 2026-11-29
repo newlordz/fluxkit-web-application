@@ -22,6 +22,7 @@ import type { Tool } from "./config"
 import type { UserAccount } from "./authService"
 
 import {
+  canUseToolNow,
   requestProApproval,
   getFormattedToolPrice,
   getToolPrice,
@@ -88,9 +89,9 @@ export default function ProActivationModal({
 
   const isPending = currentUser?.proStatus === "pending"
 
-  const isUnlocked =
-    (currentUser?.subscriptionTier === "pro" && currentUser?.proStatus === "active") ||
-    !!currentUser?.unlockedTools?.includes(tool.id)
+  // This modal only mounts when the tool is gated, so a forged Pro record must
+  // not relabel it as unlocked; the verified-session gate keeps both in step.
+  const isUnlocked = canUseToolNow(tool.id, currentUser)
 
   const activeGateway = getActiveGateway()
 

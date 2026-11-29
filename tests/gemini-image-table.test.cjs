@@ -94,6 +94,54 @@ test("Gemini uses the 3.6 primary model and returns structured rows without expo
   assert.equal(harness.calls[1].status, "success")
 })
 
+test("Gemini authorizes every provider attempt before sending and stops when a retry is denied", async () => {
+  const { extractImageTableWithGemini, GeminiImageError } = loadAdapter()
+  const harness = optionsFor(async (attempt) =>
+    attempt === 1 ? failure(503) : success(),
+  )
+  const prepared = []
+  const result = await extractImageTableWithGemini(
+    { imageBase64: "aW1hZ2U=", mimeType: "image/jpeg", apiKey: "fallback-key" },
+    {
+      ...harness.options,
+      beforeCall: async (model, attempt) => {
+        prepared.push({ model, attempt })
+        return `reserved-key-${attempt}`
+      },
+    },
+  )
+
+  assert.equal(result.attempts, 2)
+  assert.deepEqual(prepared, [
+    { model: "gemini-3.6-flash", attempt: 1 },
+    { model: "gemini-3.6-flash", attempt: 2 },
+  ])
+  const requests = harness.calls.filter((call) => call.url)
+  assert.equal(requests[0].init.headers["x-goog-api-key"], "reserved-key-1")
+  assert.equal(requests[1].init.headers["x-goog-api-key"], "reserved-key-2")
+  assert.deepEqual(harness.calls.filter((call) => call.status).map((call) => call.status), ["error", "success"])
+
+  const denied = optionsFor(async () => failure(503))
+  let preparations = 0
+  await assert.rejects(
+    extractImageTableWithGemini(
+      { imageBase64: "aW1hZ2U=", mimeType: "image/jpeg", apiKey: "test" },
+      {
+        ...denied.options,
+        beforeCall: async (_model, attempt) => {
+          preparations++
+          if (attempt === 2) throw new GeminiImageError("quota reserved", 429, "daily_user_limit")
+          return "reserved-key-1"
+        },
+      },
+    ),
+    (error) => error.code === "daily_user_limit",
+  )
+  assert.equal(preparations, 2)
+  assert.equal(denied.calls.filter((call) => call.url).length, 1)
+  assert.deepEqual(denied.calls.filter((call) => call.status).map((call) => call.status), ["error"])
+})
+
 test("Gemini retries one transient 503 before changing models", async () => {
   const { extractImageTableWithGemini } = loadAdapter()
   const harness = optionsFor(async (attempt) =>

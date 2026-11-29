@@ -46,7 +46,7 @@ import {
   Workflow,
   type LucideIcon,
 } from "lucide-react"
-import type { BadgeIconType } from "./ToolBadgeIcon"
+import type { BadgeIconType } from "./ToolBadgeIcon.tsx"
 
 export const brand = {
   name: "Masterfilepro",

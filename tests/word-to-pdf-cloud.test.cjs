@@ -215,6 +215,34 @@ test("wordToPDF: signed-out visitors still get their document's own fonts and pa
   }
 })
 
+test("wordToPDF: a preview render never calls the cloud, even for a signed-in visitor", async () => {
+  let fetched = false
+
+  const restore = withBrowserGlobals(async () => {
+    fetched = true
+    return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } })
+  })
+
+  try {
+    const services = loadServices({
+      getSessionToken: () => TOKEN,
+      authHeaders: () => ({ Authorization: `Bearer ${TOKEN}` }),
+    })
+
+    const res = await services.wordToPDF(buildA4Docx(services), { localOnly: true })
+
+    // An anonymous preview must not spend one of the visitor's daily conversions.
+    assert.equal(fetched, false)
+
+    const local = Buffer.from(await res.blob.arrayBuffer())
+    assert.equal(local.subarray(0, 5).toString("latin1"), "%PDF-")
+    const doc = await PDFDocument.load(local)
+    assert.equal(doc.getPage(0).getSize().width, 612)
+  } finally {
+    restore()
+  }
+})
+
 test("wordToPDF: a spent daily allowance falls back locally without retiring the engine", async () => {
   const outcomes = []
   const requests = []

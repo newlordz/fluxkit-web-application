@@ -134,7 +134,7 @@ function createHarness(options = {}) {
   function load(name) {
     const full = path.resolve("src", name)
     if (cache.has(full)) return cache.get(full)
-    const filename = fs.existsSync(full + ".tsx") ? full + ".tsx" : full + ".ts"
+    const filename = fs.existsSync(full) ? full : fs.existsSync(full + ".tsx") ? full + ".tsx" : full + ".ts"
     if (!fs.existsSync(filename)) return null
     const exports = {}
     cache.set(full, exports)
@@ -193,7 +193,7 @@ function createHarness(options = {}) {
 
 function hasModule(name) {
   const full = path.resolve("src", name)
-  return fs.existsSync(full + ".tsx") || fs.existsSync(full + ".ts")
+  return fs.existsSync(full) || fs.existsSync(full + ".tsx") || fs.existsSync(full + ".ts")
 }
 
 // ============================================================================
@@ -533,6 +533,72 @@ test("Tier 1 - F9: Admin Dashboard Access Control renders Admin Panel for admin"
   assert.ok(html.length > 500)
   assert.doesNotMatch(html, /404 · A SMALL DETOUR/i)
   assert.match(html, /Tool Tier|User Approval|Page Manager|Admin/i)
+})
+
+test("Tier 1 - F9b: Payment gateway cards hide secret inputs by default with Show/Hide controls", (t) => {
+  if (!hasModule("AdminPanel")) {
+    t.skip("Module src/AdminPanel.tsx not yet implemented (Milestone 3)")
+    return
+  }
+
+  const adminUser = {
+    id: "usr_admin",
+    name: "Masterfilepro Admin",
+    email: "admin@fluxkit.com",
+    provider: "email",
+    role: "admin",
+    subscriptionTier: "pro",
+    proStatus: "active",
+    createdAt: new Date().toISOString(),
+    lastLoginAt: new Date().toISOString(),
+  }
+
+  const harness = createHarness({
+    storageInitial: {
+      "masterfilepro-current-user": JSON.stringify(adminUser),
+      "masterfilepro-session-token": "admin-server-token",
+      "masterfilepro-payment-gateways": JSON.stringify([
+        {
+          id: "paystack",
+          name: "Paystack",
+          description: "",
+          enabled: true,
+          mode: "test",
+          publicKey: "pk_test_render_check_123",
+          secretKey: "sk_test_••••••••abcd",
+          hasSecretKey: true,
+          webhookSecret: "whsec_••••••••wxyz",
+          hasWebhookSecret: true,
+          currency: "GHS",
+          testStatus: "untested",
+        },
+      ]),
+    },
+  })
+
+  const AdminPanel = harness.load("AdminPanel").default
+  const html = renderToStaticMarkup(
+    React.createElement(AdminPanel, {
+      currentUser: adminUser,
+      navigate: () => {},
+      initialTab: "integrations",
+    }),
+  )
+
+  assert.match(html, /Payment Gateways/i)
+
+  const secretInput = html.match(/<input[^>]*aria-label="Secret Key"[^>]*>/)?.[0]
+  assert.ok(secretInput, "expected the secret key input to render")
+  assert.match(secretInput, /type="password"/)
+
+  const webhookInput = html.match(/<input[^>]*aria-label="Webhook Secret"[^>]*>/)?.[0]
+  assert.ok(webhookInput, "expected the webhook secret input to render")
+  assert.match(webhookInput, /type="password"/)
+
+  assert.match(html, />Show</, "secret inputs need a Show/Hide control")
+  assert.match(html, /pk_test_render_check_123/)
+  // The local cache is scrubbed of secrets at import, so no stored key may reach markup.
+  assert.doesNotMatch(html, /render_check_secret|abcd/)
 })
 
 test("Tier 1 - F10: Admin Tool Tier Management updates tool tier dynamically", (t) => {

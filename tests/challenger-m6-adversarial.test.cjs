@@ -12,7 +12,7 @@ const transpileCache = new Map()
 
 function getTranspiled(full) {
   if (transpileCache.has(full)) return transpileCache.get(full)
-  const filename = fs.existsSync(full + ".tsx") ? full + ".tsx" : full + ".ts"
+  const filename = fs.existsSync(full) ? full : fs.existsSync(full + ".tsx") ? full + ".tsx" : full + ".ts"
   const raw = fs.readFileSync(filename, "utf8")
   const code = ts.transpileModule(raw, {
     compilerOptions: {
@@ -404,10 +404,10 @@ test("Challenger M6: Document store saves, persists, and prevents hostile inject
   assert.equal(deleteSessionDocument(hostileDoc.id), true)
   assert.equal(deleteSessionDocument("non-existent-id-9999"), false)
 
-  // 4. Clear all and reseed
+  // 4. Explicit clear must stay empty instead of silently restoring sample data
   clearSessionDocuments()
   const reseeded = getSessionDocuments()
-  assert.equal(reseeded.length, 4, "Must reseed 4 starter documents on empty store")
+  assert.equal(reseeded.length, 0, "Explicit clear must not reseed documents")
 })
 
 test("Challenger M6: Route #documents renders interactive layout with search, category pills & view modes", () => {

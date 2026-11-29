@@ -1,5 +1,5 @@
 import { cors } from "../server/_lib/db.ts"
-import { getAdobeCredentials, recordApiCall } from "../server/_lib/providers.ts"
+import { completeApiCall, getAdobeCredentials, reserveApiCall } from "../server/_lib/providers.ts"
 import { readPaidBody, requirePaidAccess, requireToolAccess } from "../server/_lib/gateway.ts"
 
 export default async function handler(req: any, res: any) {
@@ -83,13 +83,14 @@ export default async function handler(req: any, res: any) {
   const actor = await requirePaidAccess(req, res, "adobe", action === "compress" ? "compress" : undefined)
   if (!actor) return
 
+  let usageId: string | null = null
+  let succeeded = false
   try {
     const body = await readPaidBody(req, res)
     if (!body) return
 
     const pdfBase64 = body.pdfBase64
     const compressionLevel = (body.compressionLevel || "MEDIUM").toUpperCase()
-    const { clientId, clientSecret } = await getAdobeCredentials()
 
     if (!pdfBase64) {
       res.status?.(400)?.json?.({ error: "pdfBase64 is required" }) ||
@@ -99,6 +100,41 @@ export default async function handler(req: any, res: any) {
 
     const fileBuffer = Buffer.from(pdfBase64, "base64")
     const originalSize = fileBuffer.length
+
+    const isExport = action === "export"
+    const targetFormat = (body.targetFormat || "docx").toLowerCase()
+    const exportTools: Record<string, string> = {
+      docx: "pdf-to-word",
+      pptx: "pdf-to-ppt",
+      xlsx: "pdf-to-excel",
+    }
+    const toolId = isExport
+      ? exportTools[targetFormat]
+      : action === "create"
+        ? /\.pptx?$/i.test(String(body.fileName || ""))
+          ? "ppt-to-pdf"
+          : "word-to-pdf"
+        : "compress"
+    if (!toolId) {
+      res.status?.(400)?.json?.({ error: "Unsupported export format" }) ||
+        res.end?.(JSON.stringify({ error: "Unsupported export format" }))
+      return
+    }
+    if (!(await requireToolAccess(actor, res, toolId))) return
+
+    const reservation = await reserveApiCall("adobe", isExport ? "export" : "compress", actor.id, {})
+    if (!reservation.ok) {
+      const quotaExhausted = reservation.reason === "quota_exhausted"
+      res.status?.(quotaExhausted ? 429 : 503)?.json?.({
+        error: quotaExhausted
+          ? "This month's cloud processing quota is used up."
+          : "Cloud processing is temporarily unavailable.",
+        code: quotaExhausted ? "quota_exhausted" : "provider_unavailable",
+      }) || res.end?.(JSON.stringify({ error: "Cloud processing is temporarily unavailable." }))
+      return
+    }
+    usageId = reservation.usageId
+    const { clientId, clientSecret } = await getAdobeCredentials(reservation.providerKeyId)
 
     const tokenRes = await fetch("https://pdf-services.adobe.io/token", {
       method: "POST",
@@ -146,27 +182,6 @@ export default async function handler(req: any, res: any) {
         res.end?.(JSON.stringify({ error: "Failed to upload PDF to Adobe asset store" }))
       return
     }
-
-    const isExport = action === "export"
-    const targetFormat = (body.targetFormat || "docx").toLowerCase()
-    const exportTools: Record<string, string> = {
-      docx: "pdf-to-word",
-      pptx: "pdf-to-ppt",
-      xlsx: "pdf-to-excel",
-    }
-    const toolId = isExport
-      ? exportTools[targetFormat]
-      : action === "create"
-        ? /\.pptx?$/i.test(String(body.fileName || ""))
-          ? "ppt-to-pdf"
-          : "word-to-pdf"
-        : "compress"
-    if (!toolId) {
-      res.status?.(400)?.json?.({ error: "Unsupported export format" }) ||
-        res.end?.(JSON.stringify({ error: "Unsupported export format" }))
-      return
-    }
-    if (!(await requireToolAccess(actor, res, toolId))) return
 
     const jobUrl = isExport
       ? "https://pdf-services.adobe.io/operation/exportpdf"
@@ -230,8 +245,8 @@ export default async function handler(req: any, res: any) {
     const dlRes = await fetch(downloadUri)
     const resultBuffer = Buffer.from(await dlRes.arrayBuffer())
 
-    // Append-only usage ledger; monthly totals are derived, never stored.
-    await recordApiCall("adobe", isExport ? "export" : "compress", actor.id, "success")
+    succeeded = true
+    await completeApiCall(usageId, "success")
 
     const responsePayload = isExport
       ? {
@@ -257,5 +272,7 @@ export default async function handler(req: any, res: any) {
   } catch (err: any) {
     res.status?.(500)?.json?.({ error: err.message }) ||
       res.end?.(JSON.stringify({ error: err.message }))
+  } finally {
+    if (usageId && !succeeded) await completeApiCall(usageId, "error")
   }
 }

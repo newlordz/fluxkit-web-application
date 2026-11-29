@@ -293,7 +293,7 @@ export async function loadFilePreview(
 
       try {
         const { wordToPDF } = await import("./services")
-        const pdfRes = await wordToPDF(file)
+        const pdfRes = await wordToPDF(file, { localOnly: true })
         if (pdfRes?.blob) {
           const pdfBuf = await pdfRes.blob.arrayBuffer()
           const doc = await PDFDocument.load(pdfBuf, { ignoreEncryption: true })
@@ -336,7 +336,7 @@ export async function loadFilePreview(
   if (isDoc) {
     try {
       const { wordToPDF } = await import("./services")
-      const pdfRes = await wordToPDF(file)
+      const pdfRes = await wordToPDF(file, { localOnly: true })
       if (pdfRes?.blob) {
         const pdfBuf = await pdfRes.blob.arrayBuffer()
         const doc = await PDFDocument.load(pdfBuf, { ignoreEncryption: true })
@@ -1342,7 +1342,7 @@ export default function DocumentPreviewModal({
     } else if (isDocxOrDoc) {
       setIsDocInspectLoading(true)
       import("./services")
-        .then((s) => s.wordToPDF(inspectDocModal.file))
+        .then((s) => s.wordToPDF(inspectDocModal.file, { localOnly: true }))
         .then((res) => (res?.blob ? res.blob.arrayBuffer() : null))
         .then((buf) => (buf ? renderPdfPageToDataUrl(buf, 1, 1.8) : null))
         .then((img) => {

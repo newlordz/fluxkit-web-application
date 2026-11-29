@@ -3,10 +3,27 @@ const ts = require("typescript")
 
 const lazyImportWithInterop = /\(\) => Promise\.resolve\(\)\.then\(\(\) => __importStar\(require\((["'])([^"']+)\1\)\)\)/g
 const lazyImportPlain = /\(\) => Promise\.resolve\(\)\.then\(\(\) => require\((["'])([^"']+)\1\)\)/g
+const documentDbStub = {
+  dbClearAllDocuments: async () => {},
+  dbDeleteDocument: async () => false,
+  dbGetAllDocuments: async () => [],
+  dbGetDocument: async () => null,
+  dbGetStorageStats: async () => ({ count: 0, totalBytes: 0, formattedSize: "0 B" }),
+  dbSaveDocument: async () => {},
+  clearDocumentSessionCache: () => {},
+  removeLegacyDocumentSessionCache: () => {},
+  getDocumentScope: () => "guest",
+  getDocumentStorageKey: (id) => `guest:${id}`,
+  isDatabaseInitialized: async () => false,
+  isDatabaseSupported: () => false,
+  markDatabaseInitialized: async () => {},
+  openDocumentDatabase: async () => null,
+}
 const load = Module._load
 let patchedTypeScript
 
 Module._load = function (request, parent, isMain) {
+  if (request === "./documentDb") return documentDbStub
   const exported = load.call(this, request, parent, isMain)
   if (request !== "typescript") return exported
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import {
   ArrowLeft,
   CheckCircle2,
@@ -44,6 +44,10 @@ import {
   type InvoiceItem,
 } from "./everydayServices"
 import { generateQR, zipFiles } from "./services"
+import QRCodeStudioModal, {
+  hasSavedQrDesign,
+  type QRCodeStudioModalHandle,
+} from "./QRCodeStudioModal"
 
 function downloadBlob(name: string, blob: Blob) {
   const url = URL.createObjectURL(blob)
@@ -880,6 +884,8 @@ function QrConnectTool({ onComplete }: { onComplete: (name: string) => void }) {
   const [qr, setQr] = useState("")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const [studioOpen, setStudioOpen] = useState(false)
+  const studioRef = useRef<QRCodeStudioModalHandle | null>(null)
 
   const payload =
     mode === "wifi"
@@ -896,7 +902,16 @@ function QrConnectTool({ onComplete }: { onComplete: (name: string) => void }) {
     setBusy(true)
     setError("")
     try {
-      setQr(await generateQR(payload))
+      const plainQr = await generateQR(payload)
+      let nextQr = plainQr
+      if (hasSavedQrDesign() && studioRef.current) {
+        try {
+          nextQr = await studioRef.current.renderValue(payload)
+        } catch {
+          nextQr = plainQr
+        }
+      }
+      setQr(nextQr)
       notify("QR code ready", "success")
       onComplete("WiFi & Payment QR")
     } catch (issue) {
@@ -1009,9 +1024,14 @@ function QrConnectTool({ onComplete }: { onComplete: (name: string) => void }) {
         {qr ? (
           <div style={{ textAlign: "center" }}>
             <img className="qr-result" src={qr} alt="Generated QR code" />
-            <button type="button" className="primary" onClick={downloadQr}>
-              <Download size={16} /> Download PNG
-            </button>
+            <div style={{ display: "flex", gap: 10, justifyContent: "center", flexWrap: "wrap" }}>
+              <button type="button" className="primary" onClick={downloadQr}>
+                <Download size={16} /> Download PNG
+              </button>
+              <button type="button" className="text-button" onClick={() => setStudioOpen(true)}>
+                Customize design &amp; colors
+              </button>
+            </div>
           </div>
         ) : (
           <EmptyResult
@@ -1023,6 +1043,16 @@ function QrConnectTool({ onComplete }: { onComplete: (name: string) => void }) {
           />
         )}
       </section>
+      <QRCodeStudioModal
+        ref={studioRef}
+        value={payload || "https://masterfilepro.com"}
+        isOpen={studioOpen}
+        onClose={() => setStudioOpen(false)}
+        onApply={(styled) => {
+          setQr(styled)
+          notify("Customized QR code updated", "success")
+        }}
+      />
     </div>
   )
 }

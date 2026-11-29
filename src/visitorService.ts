@@ -18,6 +18,43 @@ export interface VisitorLoadResult {
   records: VisitorRecord[]
 }
 
+const VISITOR_CACHE_PREFIX = "masterfilepro_visitor_log:"
+
+export function clearVisitorLogCache(): void {
+  try {
+    const storage = window.sessionStorage
+    const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index))
+    for (const key of keys) {
+      if (key === "masterfilepro_visitor_log" || key?.startsWith(VISITOR_CACHE_PREFIX)) {
+        storage.removeItem(key)
+      }
+    }
+  } catch {
+    /* storage may be unavailable */
+  }
+}
+
+export function readVisitorLogCache(userId: string): VisitorRecord[] | null {
+  if (!userId) return null
+  try {
+    const stored = window.sessionStorage.getItem(`${VISITOR_CACHE_PREFIX}${userId}`)
+    if (!stored) return null
+    const parsed = JSON.parse(stored)
+    return Array.isArray(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+export function writeVisitorLogCache(userId: string, records: VisitorRecord[]): void {
+  if (!userId) return
+  try {
+    window.sessionStorage.setItem(`${VISITOR_CACHE_PREFIX}${userId}`, JSON.stringify(records))
+  } catch {
+    /* storage may be unavailable */
+  }
+}
+
 export async function fetchVisitorLog(): Promise<VisitorLoadResult> {
   if (!getSessionToken()) return { ok: false, records: [] }
 

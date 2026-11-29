@@ -11,7 +11,7 @@ const transpileCache = new Map()
 
 function getTranspiled(full) {
   if (transpileCache.has(full)) return transpileCache.get(full)
-  const filename = fs.existsSync(full + ".tsx") ? full + ".tsx" : full + ".ts"
+  const filename = fs.existsSync(full) ? full : fs.existsSync(full + ".tsx") ? full + ".tsx" : full + ".ts"
   const raw = fs.readFileSync(filename, "utf8")
   let code = ts.transpileModule(raw, {
     compilerOptions: {

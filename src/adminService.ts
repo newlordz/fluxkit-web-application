@@ -9,7 +9,7 @@ import {
   pushUserToCloud,
   SEEDED_ADMIN_ACCOUNT,
 } from "./authService"
-import { authHeaders, getSessionToken, sharedGetJson } from "./sessionService"
+import { authHeaders, getSessionToken, isSessionVerified, sharedGetJson } from "./sessionService"
 export { isRootAdmin } from "./authService"
 import { tools } from "./config"
 import {
@@ -49,6 +49,9 @@ function getStorage(): Storage | null {
 }
 
 export function getAllToolTiers(): Record<string, ToolTier> {
+  // Memory wins once this tab has the server's configuration, so editing the
+  // localStorage copy in devtools cannot demote a paid tool to standard.
+  if (inMemoryTiers) return { ...inMemoryTiers }
   const storage = getStorage()
   if (storage) {
     try {
@@ -56,7 +59,6 @@ export function getAllToolTiers(): Record<string, ToolTier> {
       if (raw) return JSON.parse(raw)
     } catch {}
   }
-  if (inMemoryTiers) return { ...inMemoryTiers }
   return {}
 }
 
@@ -277,6 +279,22 @@ export function canUserAccessTool(
     return true
   }
   return false
+}
+
+/**
+ * UI gate for paid surfaces. Freely available tools stay open, but access to a
+ * Pro tool is decided by claims (admin, active Pro, tool unlock) that live in
+ * editable storage, so a claim only counts once the server confirmed the session
+ * during this page load. The server re-checks the same entitlement on every paid
+ * API call; this only keeps the interface honest.
+ */
+export function canUseToolNow(
+  toolId: string,
+  user: UserAccount | null,
+): boolean {
+  if (!canUserAccessTool(toolId, user)) return false
+  if (getToolTier(toolId) !== "pro") return true
+  return isSessionVerified(user)
 }
 
 export type ToolPaymentStatus = {

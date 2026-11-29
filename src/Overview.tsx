@@ -93,6 +93,7 @@ const CONVERT_EXPORT_IDS = [
   "ppt-to-pdf",
   "pdf-to-jpg",
   "jpg-to-pdf",
+  "image-convert",
   "convert",
   "edi-convert",
   "csv-convert",

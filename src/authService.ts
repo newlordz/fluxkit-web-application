@@ -8,11 +8,15 @@ import {
   serverSignIn,
   serverSignOut,
   serverSignUp,
+  serverResendVerification,
+  serverVerifyEmail,
   setSessionToken,
   verifySession,
   type ServerSession,
 } from "./sessionService"
 import { clearLegacyAuthStorage, clearLegacyProviderSecrets } from "./securityStorage"
+import { clearVisitorLogCache } from "./visitorService"
+import { clearDocumentSessionCache } from "./documentDb"
 
 clearLegacyAuthStorage()
 clearLegacyProviderSecrets()
@@ -49,6 +53,8 @@ export interface UserAccount {
   proStatus: "none" | "pending" | "active"
 
   unlockedTools?: string[]
+
+  emailVerified?: boolean
 
   createdAt: string
 
@@ -358,6 +364,8 @@ export async function pushUserToCloud(user: UserAccount): Promise<boolean> {
 
 export function saveCurrentUser(user: UserAccount): void {
   if (!isUserAccount(user) || !getSessionToken()) return
+  const accountChanged = getCurrentUser()?.id !== user.id
+  if (accountChanged) clearVisitorLogCache()
   const storage = getUserStorage()
 
   if (!storage || typeof storage.setItem !== "function") return
@@ -365,6 +373,7 @@ export function saveCurrentUser(user: UserAccount): void {
   try {
     storage.setItem(CURRENT_USER_KEY, JSON.stringify(user))
     removeLegacyCurrentUser()
+    if (accountChanged) clearDocumentSessionCache()
 
     // Automatically sync updated account with serverless cloud database
     pushUserToCloud(user)
@@ -419,6 +428,7 @@ export function updateRegisteredAccount(user: UserAccount): void {
 
 export function clearCurrentUser(): void {
   registeredAccounts = []
+  clearVisitorLogCache()
   clearLegacyAuthStorage()
   removeLegacyCurrentUser()
   const storage = getUserStorage()
@@ -430,6 +440,8 @@ export function clearCurrentUser(): void {
       /* ignore */
     }
   }
+
+  clearDocumentSessionCache()
 
   if (typeof window !== "undefined") {
     window.dispatchEvent(
@@ -555,10 +567,14 @@ async function localSignUp(values: SignUpValues): Promise<UserAccount> {
       subscriptionTier: session.user.subscriptionTier,
       proStatus: session.user.proStatus,
       unlockedTools: session.user.unlockedTools || [],
+      emailVerified: session.user.emailVerified === true,
       requirePasswordReset: session.mustResetPassword === true,
       createdAt: new Date().toISOString(),
       lastLoginAt: new Date().toISOString(),
-      message: "Account created.",
+      message:
+        session.verificationSent === false
+          ? "Account created, but the verification email could not be sent. Resend it from Workspace settings to unlock cloud processing."
+          : "Account created. Check your inbox for the 6-digit code that unlocks cloud processing.",
     }
 
     saveRegisteredAccounts([...getRegisteredAccounts(), created])
@@ -587,6 +603,7 @@ function userFromServerSession(session: ServerSession): UserAccount {
     subscriptionTier: session.user.subscriptionTier,
     proStatus: session.user.proStatus,
     unlockedTools: session.user.unlockedTools || [],
+    emailVerified: session.user.emailVerified === true,
     requirePasswordReset: session.mustResetPassword === true,
     createdAt: known?.createdAt || new Date().toISOString(),
     lastLoginAt: new Date().toISOString(),
@@ -610,6 +627,7 @@ export async function reconcileSessionWithServer(): Promise<"signed-in" | "signe
       local.proStatus !== serverUser.proStatus ||
       local.provider !== serverUser.provider ||
       local.requirePasswordReset !== serverUser.requirePasswordReset ||
+      local.emailVerified !== serverUser.emailVerified ||
       JSON.stringify(local.unlockedTools || []) !== JSON.stringify(serverUser.unlockedTools || [])
     ) {
       saveCurrentUser(serverUser)
@@ -740,6 +758,25 @@ export async function completePasswordReset(
       "Your password has been successfully reset. You can now sign in with your new password.",
     user,
   }
+}
+
+/** Confirms the emailed code; cloud processing unlocks after this succeeds. */
+export async function verifyEmail(
+  email: string,
+  code: string,
+): Promise<{ ok: boolean; message?: string; error?: string }> {
+  const cleanEmail = (email || "").trim().toLowerCase()
+  const cleanCode = (code || "").trim()
+  if (!cleanCode.match(/^\d{6}$/)) throw new Error("Enter the 6-digit code from the email.")
+  const server = await serverVerifyEmail(cleanEmail, cleanCode)
+  if (!server) throw new Error("Verification is unavailable. Please check your connection and try again.")
+  return server
+}
+
+export async function resendVerificationEmail(): Promise<{ ok: boolean; message?: string; error?: string }> {
+  const server = await serverResendVerification()
+  if (!server) throw new Error("Sign in to resend the verification email.")
+  return server
 }
 
 /**

@@ -208,7 +208,7 @@ export default function ImageCropEditor({
             />
           ))}
           <span className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-md bg-slate-950/80 px-2 py-1 text-xs font-semibold text-white">
-            {Math.round(crop.width)} × {Math.round(crop.height)}
+            Selected source: {Math.round(crop.width)} × {Math.round(crop.height)} px
           </span>
         </div>
       )}
