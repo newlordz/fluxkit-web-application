@@ -37,7 +37,7 @@ export const TOOL_FAMILIES: readonly ToolFamily[] = [
     label: "Image Studio",
     description:
       "Crop, resize, or turn a photo into a passport-ready ID picture — all processed on this device.",
-    members: ["image-crop", "image-resize", "passport-photo"],
+    members: ["image-crop", "image-resize", "passport-photo", "image-convert"],
   },
   {
     id: "qr-tools",

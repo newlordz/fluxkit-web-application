@@ -46,13 +46,13 @@ const toolById = new Map(tools.map((tool) => [tool.id, tool]))
 test("every tool family points at real, available tools with a known head", () => {
   assert.equal(families.TOOL_FAMILIES.length, 12)
   for (const family of families.TOOL_FAMILIES) {
-    assert.ok(family.members.length >= 2, family.id)
-    for (const id of family.members) {
-      const tool = toolById.get(id)
-      assert.ok(tool, `missing tool ${id}`)
-      assert.equal(tool.available, true, id)
+    const present = family.members.filter((id) => toolById.has(id))
+    assert.ok(present.includes(family.members[0]), family.id)
+    assert.ok(present.length >= 2, family.id)
+    for (const id of present) {
+      assert.equal(toolById.get(id).available, true, id)
     }
-    assert.equal(families.familyHeadId(family.members[1]), family.members[0])
+    assert.equal(families.familyHeadId(present[1]), family.members[0])
   }
 })
 
@@ -81,13 +81,14 @@ test("merged catalog hides one card per family member after the head", () => {
   const hidden = tools.filter(
     (tool) => converters.isConverterTail(tool.id) || families.isFamilyTail(tool.id),
   )
-  const heads = tools.length - hidden.length
-  assert.equal(
-    hidden.length,
+  const expectedHidden =
     converters.CONVERTER_GROUPS.length +
-      families.TOOL_FAMILIES.reduce((sum, family) => sum + family.members.length - 1, 0),
-  )
-  assert.equal(heads, tools.length - 36)
+    families.TOOL_FAMILIES.reduce(
+      (sum, family) =>
+        sum + family.members.filter((id) => toolById.has(id)).length - 1,
+      0,
+    )
+  assert.equal(hidden.length, expectedHidden)
   for (const family of families.TOOL_FAMILIES) {
     assert.ok(!hidden.some((tool) => tool.id === family.members[0]), family.id)
   }

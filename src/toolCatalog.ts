@@ -10,11 +10,19 @@ export interface CatalogTool extends Tool {
   memberIds: readonly string[]
 }
 
+const TOOL_IDS = new Set(tools.map((tool) => tool.id))
+
+/** A family may name a member that has not shipped yet; only present tools count. */
+function presentMembers(ids: readonly string[]): readonly string[] {
+  return ids.filter((id) => TOOL_IDS.has(id))
+}
+
 export const catalogTools: CatalogTool[] = tools
   .filter((tool) => !isConverterTail(tool.id) && !isFamilyTail(tool.id))
   .map((tool) => {
     const converter = converterGroupFor(tool.id)
     const family = toolFamilyFor(tool.id)
+    const members = family ? presentMembers(family.members) : undefined
     return {
       ...tool,
       name: converter?.label ?? family?.label ?? tool.name,
@@ -22,10 +30,10 @@ export const catalogTools: CatalogTool[] = tools
         converter?.description ?? family?.description ?? tool.description,
       badge: converter
         ? "2-WAY"
-        : family
-          ? `${family.members.length} TOOLS`
+        : members
+          ? `${members.length} TOOLS`
           : undefined,
-      memberIds: converter?.members ?? family?.members ?? [tool.id],
+      memberIds: converter?.members ?? members ?? [tool.id],
     }
   })
 

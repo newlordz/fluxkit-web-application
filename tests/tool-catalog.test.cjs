@@ -39,11 +39,21 @@ function loadSource(name, overrides = {}, globals = {}) {
 }
 
 const catalog = loadSource("toolCatalog")
+const families = loadSource("toolFamilies")
+const converters = loadSource("converterGroups")
 const { tools } = loadSource("config")
 const entries = catalog.catalogTools
+const toolIds = new Set(tools.map((tool) => tool.id))
+const expectedHidden =
+  converters.CONVERTER_GROUPS.length +
+  families.TOOL_FAMILIES.reduce(
+    (sum, family) =>
+      sum + family.members.filter((id) => toolIds.has(id)).length - 1,
+    0,
+  )
 
 test("the catalog exposes one card per merged group and standalone tool", () => {
-  assert.equal(entries.length, tools.length - 36)
+  assert.equal(entries.length, tools.length - expectedHidden)
   assert.equal(new Set(entries.map((entry) => entry.id)).size, entries.length)
   assert.equal(entries.filter((entry) => entry.badge).length, 16)
 })
@@ -64,11 +74,14 @@ test("merged cards carry their group label, blurb and badge", () => {
 
   const image = entries.find((entry) => entry.id === "image-crop")
   assert.equal(image.name, "Image Studio")
-  assert.equal(image.badge, "3 TOOLS")
-  assert.deepEqual(
-    Array.from(image.memberIds),
-    ["image-crop", "image-resize", "passport-photo"],
-  )
+  const imageMembers = [
+    "image-crop",
+    "image-resize",
+    "passport-photo",
+    "image-convert",
+  ].filter((id) => toolIds.has(id))
+  assert.deepEqual(Array.from(image.memberIds), imageMembers)
+  assert.equal(image.badge, `${imageMembers.length} TOOLS`)
 
   const qr = entries.find((entry) => entry.id === "qr-scanner")
   assert.equal(qr.name, "QR Codes & Passes")

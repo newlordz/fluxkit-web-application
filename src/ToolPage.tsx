@@ -4186,23 +4186,27 @@ export default function ToolPage({
               role="group"
               aria-label={`${family.label} tools`}
             >
-              {family.members.map((id) => {
-                const active = id === tool.id
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    className={
-                      active ? "tool-switch-option active" : "tool-switch-option"
-                    }
-                    aria-pressed={active}
-                    disabled={active}
-                    onClick={() => navigate(id)}
-                  >
-                    {memberName(id)}
-                  </button>
-                )
-              })}
+              {family.members
+                .filter((id) => allTools.some((t) => t.id === id))
+                .map((id) => {
+                  const active = id === tool.id
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      className={
+                        active
+                          ? "tool-switch-option active"
+                          : "tool-switch-option"
+                      }
+                      aria-pressed={active}
+                      disabled={active}
+                      onClick={() => navigate(id)}
+                    >
+                      {memberName(id)}
+                    </button>
+                  )
+                })}
             </div>
           )
         }
