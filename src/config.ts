@@ -453,6 +453,18 @@ export const tools: Tool[] = [
     "TO PDF",
   ),
   tool(
+    "image-convert",
+    "Image Format Converter",
+    "Convert JPG, JPEG, and PNG images between formats in your browser, with no quality loss beyond re-encoding.",
+    "File tools",
+    Image,
+    true,
+    false,
+    "blue",
+    undefined,
+    "JPG / PNG",
+  ),
+  tool(
     "sign-pdf",
     "Sign PDF",
     "Place a drawn or typed signature on a page. A visual stamp, not a verified e-signature.",

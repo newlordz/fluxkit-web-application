@@ -15,6 +15,14 @@ import { isPassportImageFile } from "./passportPhoto"
 import { isEditableImageFile } from "./imageEditing"
 
 import {
+  convertImageFormat,
+  detectImageFormat,
+  isConvertibleImageFile,
+  type ImageConvertQuality,
+  type ImageConvertTarget,
+} from "./imageConversion"
+
+import {
   assessImageTable,
   type ImageTable,
   type ImageTableAssessment,
@@ -2111,6 +2119,10 @@ export default function ToolPage({
       return ".jpg,.jpeg,.png,.webp,.avif,image/jpeg,image/png,image/webp,image/avif"
     }
 
+    if (id === "image-convert") {
+      return ".jpg,.jpeg,.png,image/jpeg,image/png"
+    }
+
     if (id.includes("jpg") || id.includes("image")) {
       return ".jpg,.jpeg,.png,.webp,image/*,.pdf,application/pdf"
     }
@@ -2241,6 +2253,8 @@ export default function ToolPage({
         errors.push(`${file.name}: choose a JPG, PNG, WebP, or AVIF image.`)
       } else if (["image-crop", "image-resize"].includes(tool.id) && !isEditableImageFile(file)) {
         errors.push(`${file.name}: choose a JPG, PNG, WebP, or AVIF image.`)
+      } else if (tool.id === "image-convert" && !isConvertibleImageFile(file)) {
+        errors.push(`${file.name}: choose a JPG, JPEG, or PNG image.`)
       } else if (file.size > 25 * 1024 * 1024) {
         errors.push(`${file.name}: maximum size is 25 MB.`)
       } else {
@@ -3732,7 +3746,26 @@ export default function ToolPage({
 
         return
       }
-      // 4. File Tools (client-side processing)
+      // 4. Image format conversion
+      else if (tool.id === "image-convert") {
+        if (files.length < 1)
+          throw new Error("Choose a JPG, JPEG, or PNG image to convert.")
+
+        const source = files[0]
+        const target: ImageConvertTarget =
+          optionA === "jpg" || optionA === "png"
+            ? optionA
+            : detectImageFormat(source) === "png"
+              ? "jpg"
+              : "png"
+
+        const converted = await convertImageFormat(source, target, {
+          quality: (optionB || "high") as ImageConvertQuality,
+        })
+
+        setResult({ name: converted.name, blob: converted.blob })
+      }
+      // 5. File Tools (client-side processing)
       else if (tool.category === "File tools") {
         if (files.length < 1 && !value.trim()) {
           throw new Error(`Select or drop a file to process with ${tool.name}.`)
@@ -8581,6 +8614,57 @@ export default function ToolPage({
                     </button>
                   )}
 
+                {tool.id === "image-convert" && (
+                  <>
+                    <label style={{ marginTop: "12px" }}>
+                      Convert to
+                      <select
+                        value={optionA || "auto"}
+                        onChange={(e) => setOptionA(e.target.value)}
+                      >
+                        <option value="auto">
+                          Opposite format (recommended)
+                        </option>
+                        <option value="jpg">JPG — photos, smaller files</option>
+                        <option value="png">PNG — sharp edges, transparency</option>
+                      </select>
+                      <small
+                        style={{
+                          color: "var(--muted)",
+                          display: "block",
+                          marginTop: "4px",
+                          fontSize: "12px",
+                        }}
+                      >
+                        Transparent areas turn white when you pick JPG.
+                      </small>
+                    </label>
+
+                    <label style={{ marginTop: "12px" }}>
+                      JPG quality
+                      <select
+                        value={optionB || "high"}
+                        onChange={(e) => setOptionB(e.target.value)}
+                      >
+                        <option value="high">High (92%)</option>
+                        <option value="balanced">Balanced (85%)</option>
+                        <option value="compact">Compact (70%)</option>
+                      </select>
+                      <small
+                        style={{
+                          color: "var(--muted)",
+                          display: "block",
+                          marginTop: "4px",
+                          fontSize: "12px",
+                        }}
+                      >
+                        Applies when the output is JPG. PNG output keeps every
+                        pixel.
+                      </small>
+                    </label>
+                  </>
+                )}
+
                 {tool.id === "merge-word" && (
                   <label style={{ marginTop: "12px" }}>
                     Document Separation
@@ -13153,7 +13237,9 @@ export default function ToolPage({
                     ) : (
                       <>
                         <Download size={16} /> Download{" "}
-                        {result.name.endsWith(".pdf") ? "PDF" : "File"}
+                        {/\.(pdf|png|jpe?g)$/i.test(result.name)
+                          ? result.name.split(".").pop()!.toUpperCase()
+                          : "File"}
                       </>
                     )}
                   </button>

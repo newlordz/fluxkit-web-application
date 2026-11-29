@@ -75,6 +75,7 @@ export const TOOL_IDS = [
   "meetings",
   "whiteboards",
   "visitor-pass",
+  "image-convert",
   "scan-to-pdf",
   "image-compressor",
   "resume-checker",
