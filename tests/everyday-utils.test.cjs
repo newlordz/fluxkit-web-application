@@ -34,6 +34,7 @@ test("resume analysis scores keyword coverage and flags gaps", () => {
   assert.ok(report.score >= 0 && report.score <= 100)
   assert.ok(report.matchedKeywords.includes("react"))
   assert.ok(report.missingKeywords.includes("graphql"))
+  assert.ok(!report.missingKeywords.includes("required"))
   assert.equal(report.checks.length, 5)
   assert.ok(report.checks.some((check) => check.label === "Contact details" && check.pass))
 })
@@ -52,6 +53,22 @@ test("meeting notes extract actions, owners, and decisions", () => {
   assert.equal(report.decisions.length, 1)
   const markdown = utils.meetingMarkdown(report)
   assert.ok(markdown.includes("- [ ] Ama will send the deck"))
+})
+
+test("meeting notes drop owner stopwords and catch owner-led tasks", () => {
+  const notes = [
+    "Attendees: Ama, Kwesi",
+    "- Ama to prepare the Q4 budget by Friday",
+    "- Need to review onboarding docs",
+    "Decision: launch moves to January",
+  ].join("\n")
+  const report = utils.extractMeetingItems(notes)
+  const budget = report.actions.find((action) => action.text.includes("Q4 budget"))
+  const review = report.actions.find((action) => action.text.includes("onboarding docs"))
+  assert.equal(budget && budget.owner, "Ama")
+  assert.equal(review && review.owner, undefined)
+  assert.equal(report.decisions.length, 1)
+  assert.ok(report.decisions[0].includes("launch moves to January"))
 })
 
 test("unit conversion handles length and temperature", () => {

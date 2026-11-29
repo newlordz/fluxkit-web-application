@@ -90,6 +90,12 @@ const STOPWORDS = new Set([
   "plus",
   "per",
   "etc",
+  "need",
+  "needs",
+  "require",
+  "required",
+  "preferred",
+  "desirable",
 ])
 
 export function normalizeWhitespace(text: string): string {
@@ -219,6 +225,21 @@ export interface MeetingReport {
   attendees: string[]
 }
 
+const OWNER_STOPWORDS = new Set([
+  "need",
+  "needs",
+  "must",
+  "should",
+  "please",
+  "remember",
+  "ensure",
+  "action",
+  "todo",
+  "to-do",
+  "next",
+  "follow",
+])
+
 function cleanNoteLine(line: string): string {
   return line
     .replace(/^[\s>*\-•\u2022]+/, "")
@@ -254,7 +275,7 @@ export function extractMeetingItems(notes: string): MeetingReport {
     if (seen.has(key)) continue
 
     if (
-      /(decided|agreed|approved|signed off|conclusion)/i.test(cleaned) &&
+      /(decided|decision|agreed|approved|signed off|conclusion)/i.test(cleaned) &&
       !checkbox
     ) {
       decisions.push(cleaned)
@@ -266,16 +287,18 @@ export function extractMeetingItems(notes: string): MeetingReport {
       checkbox ||
       /^(action|todo|to-do|next step|follow[- ]?up)\b/i.test(cleaned) ||
       /@[a-z][\w.-]*/i.test(cleaned) ||
+      /^[A-Z][a-z]+\s+to\s+[a-z]/.test(cleaned) ||
       /\b(will|needs? to|must|should|assigned to|due)\b/i.test(cleaned)
 
     if (looksLikeAction) {
       const ownerMatch =
         cleaned.match(/@([A-Za-z][\w.-]*)/) ||
         cleaned.match(/\b([A-Z][a-z]+)\s+(?:will|to|owns|is going to)\b/)
-      actions.push({
-        text: cleaned,
-        owner: ownerMatch ? ownerMatch[1] : undefined,
-      })
+      const owner =
+        ownerMatch && !OWNER_STOPWORDS.has(ownerMatch[1].toLowerCase())
+          ? ownerMatch[1]
+          : undefined
+      actions.push({ text: cleaned, owner })
       seen.add(key)
     }
   }
