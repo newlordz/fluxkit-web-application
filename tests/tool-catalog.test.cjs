@@ -43,9 +43,9 @@ const { tools } = loadSource("config")
 const entries = catalog.catalogTools
 
 test("the catalog exposes one card per merged group and standalone tool", () => {
-  assert.equal(entries.length, 31)
-  assert.equal(new Set(entries.map((entry) => entry.id)).size, 31)
-  assert.equal(entries.filter((entry) => entry.badge).length, 14)
+  assert.equal(entries.length, tools.length - 36)
+  assert.equal(new Set(entries.map((entry) => entry.id)).size, entries.length)
+  assert.equal(entries.filter((entry) => entry.badge).length, 16)
 })
 
 test("merged cards carry their group label, blurb and badge", () => {
@@ -64,6 +64,7 @@ test("merged cards carry their group label, blurb and badge", () => {
 
   const image = entries.find((entry) => entry.id === "image-crop")
   assert.equal(image.name, "Image Studio")
+  assert.equal(image.badge, "3 TOOLS")
   assert.deepEqual(
     Array.from(image.memberIds),
     ["image-crop", "image-resize", "passport-photo"],
@@ -117,6 +118,30 @@ test("merged cards carry their group label, blurb and badge", () => {
   assert.equal(create.name, "Create a PDF")
   assert.equal(create.badge, "2 TOOLS")
   assert.deepEqual(Array.from(create.memberIds), ["text-pdf", "markdown-pdf"])
+
+  const arrange = entries.find((entry) => entry.id === "organize-pdf")
+  assert.equal(arrange.name, "Arrange PDF Pages")
+  assert.equal(arrange.badge, "5 TOOLS")
+  assert.deepEqual(
+    Array.from(arrange.memberIds),
+    ["organize-pdf", "rotate-pdf", "page-numbers-pdf", "crop-pdf", "flatten-pdf"],
+  )
+
+  const formats = entries.find((entry) => entry.id === "convert")
+  assert.equal(formats.name, "Format Converters")
+  assert.equal(formats.badge, "4 TOOLS")
+  assert.deepEqual(
+    Array.from(formats.memberIds),
+    ["convert", "edi-convert", "csv-convert", "batch-convert"],
+  )
+
+  const workspace = entries.find((entry) => entry.id === "documents")
+  assert.equal(workspace.name, "Workspace")
+  assert.equal(workspace.badge, "4 TOOLS")
+  assert.deepEqual(
+    Array.from(workspace.memberIds),
+    ["documents", "activity", "meetings", "whiteboards"],
+  )
 })
 
 test("standalone tools keep their own name and members", () => {
@@ -143,4 +168,7 @@ test("every tool id maps to a visible catalog card", () => {
   assert.equal(catalog.catalogIdFor("humanizer"), "rewrite")
   assert.equal(catalog.catalogIdFor("markdown-pdf"), "text-pdf")
   assert.equal(catalog.catalogIdFor("compress"), "compress")
+  assert.equal(catalog.catalogIdFor("flatten-pdf"), "organize-pdf")
+  assert.equal(catalog.catalogIdFor("csv-convert"), "convert")
+  assert.equal(catalog.catalogIdFor("meetings"), "documents")
 })

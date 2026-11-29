@@ -23,8 +23,14 @@ export const TOOL_FAMILIES: readonly ToolFamily[] = [
     id: "arrange-pdf",
     label: "Arrange PDF Pages",
     description:
-      "Reorder pages, rotate them, or stamp page numbers — all from one workspace.",
-    members: ["organize-pdf", "rotate-pdf", "page-numbers-pdf"],
+      "Reorder pages, rotate them, stamp page numbers, crop a page, or flatten a form — all from one workspace.",
+    members: [
+      "organize-pdf",
+      "rotate-pdf",
+      "page-numbers-pdf",
+      "crop-pdf",
+      "flatten-pdf",
+    ],
   },
   {
     id: "image-studio",
@@ -81,6 +87,20 @@ export const TOOL_FAMILIES: readonly ToolFamily[] = [
     description:
       "Turn plain text or a Markdown/HTML document into a clean, downloadable PDF.",
     members: ["text-pdf", "markdown-pdf"],
+  },
+  {
+    id: "format-converters",
+    label: "Format Converters",
+    description:
+      "Convert between common formats, including CSV spreadsheets, EDI files, and Windows scripts — one home for every specialist converter.",
+    members: ["convert", "edi-convert", "csv-convert", "batch-convert"],
+  },
+  {
+    id: "workspace",
+    label: "Workspace",
+    description:
+      "Find your documents, follow activity, join a video meeting, or sketch on a whiteboard — the shared work area in one place.",
+    members: ["documents", "activity", "meetings", "whiteboards"],
   },
 ]
 
