@@ -127,8 +127,10 @@ import {
   pathForPage,
   updatePageMetadata,
 } from "./seo"
+import { isEverydayTool } from "./everydayToolIds"
 
 const ToolPage = lazy(() => import("./ToolPage"))
+const EverydayToolPage = lazy(() => import("./EverydayTools"))
 const AudioToText = lazy(() => import("./AudioToText"))
 const AdminPanel = lazy(() => import("./AdminPanel"))
 const ProActivationModal = lazy(() => import("./ProActivationModal"))
@@ -3092,6 +3094,28 @@ export default function App() {
                     setCurrentUser(upgraded)
                   }}
                   onNavigate={navigate}
+                />
+              ) : isEverydayTool(selected.id) ? (
+                <EverydayToolPage
+                  key={`${page}-${stagingToken}`}
+                  tool={selected}
+                  initialFiles={stagedFiles}
+                  navigate={navigate}
+                  onComplete={(name) =>
+                    setActivity((a) => [
+                      {
+                        name,
+
+                        time: new Date().toLocaleTimeString([], {
+                          hour: "2-digit",
+
+                          minute: "2-digit",
+                        }),
+                      },
+
+                      ...a,
+                    ])
+                  }
                 />
               ) : (
                 <ToolPage

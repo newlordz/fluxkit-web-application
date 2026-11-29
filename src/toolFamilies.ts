@@ -36,15 +36,15 @@ export const TOOL_FAMILIES: readonly ToolFamily[] = [
     id: "image-studio",
     label: "Image Studio",
     description:
-      "Crop, resize, or turn a photo into a passport-ready ID picture — all processed on this device.",
-    members: ["image-crop", "image-resize", "passport-photo", "image-convert"],
+      "Crop, resize, compress, or convert a photo — and turn one into a passport-ready ID picture — all processed on this device.",
+    members: ["image-crop", "image-resize", "passport-photo", "image-convert", "image-compressor"],
   },
   {
     id: "qr-tools",
     label: "QR Codes & Passes",
     description:
-      "Scan a code, or create contact, event, visitor-pass, and batch QR codes — five tools in one workspace.",
-    members: ["qr-scanner", "qr-vcard", "qr-event", "qr-batch", "visitor-pass"],
+      "Scan a code, create contact, event, visitor-pass, batch, WiFi, and payment codes — one workspace for every QR you hand out.",
+    members: ["qr-scanner", "qr-vcard", "qr-event", "qr-batch", "visitor-pass", "qr-connect"],
   },
   {
     id: "compress-pipeline",
@@ -57,8 +57,8 @@ export const TOOL_FAMILIES: readonly ToolFamily[] = [
     id: "document-ai",
     label: "Document AI",
     description:
-      "Summarize a document, ask it questions, pull out keywords, read the sentiment, or compare two texts — all from one workspace.",
-    members: ["summarize", "ask", "keywords", "sentiment", "compare"],
+      "Summarize a document, ask it questions, pull out keywords, read the sentiment, compare two texts, or turn meeting notes into action items — all from one workspace.",
+    members: ["summarize", "ask", "keywords", "sentiment", "compare", "meeting-actions"],
   },
   {
     id: "edit-sign",

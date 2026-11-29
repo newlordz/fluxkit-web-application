@@ -79,16 +79,17 @@ test("merged cards carry their group label, blurb and badge", () => {
     "image-resize",
     "passport-photo",
     "image-convert",
+    "image-compressor",
   ].filter((id) => toolIds.has(id))
   assert.deepEqual(Array.from(image.memberIds), imageMembers)
   assert.equal(image.badge, `${imageMembers.length} TOOLS`)
 
   const qr = entries.find((entry) => entry.id === "qr-scanner")
   assert.equal(qr.name, "QR Codes & Passes")
-  assert.equal(qr.badge, "5 TOOLS")
+  assert.equal(qr.badge, "6 TOOLS")
   assert.deepEqual(
     Array.from(qr.memberIds),
-    ["qr-scanner", "qr-vcard", "qr-event", "qr-batch", "visitor-pass"],
+    ["qr-scanner", "qr-vcard", "qr-event", "qr-batch", "visitor-pass", "qr-connect"],
   )
 
   const studio = entries.find((entry) => entry.id === "qr")
@@ -105,10 +106,10 @@ test("merged cards carry their group label, blurb and badge", () => {
 
   const docAi = entries.find((entry) => entry.id === "summarize")
   assert.equal(docAi.name, "Document AI")
-  assert.equal(docAi.badge, "5 TOOLS")
+  assert.equal(docAi.badge, "6 TOOLS")
   assert.deepEqual(
     Array.from(docAi.memberIds),
-    ["summarize", "ask", "keywords", "sentiment", "compare"],
+    ["summarize", "ask", "keywords", "sentiment", "compare", "meeting-actions"],
   )
 
   const edit = entries.find((entry) => entry.id === "edit-pdf")

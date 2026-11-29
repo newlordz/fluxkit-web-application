@@ -75,6 +75,17 @@ export const TOOL_IDS = [
   "meetings",
   "whiteboards",
   "visitor-pass",
+  "scan-to-pdf",
+  "image-compressor",
+  "resume-checker",
+  "invoice-generator",
+  "pdf-to-markdown",
+  "meeting-actions",
+  "qr-connect",
+  "unit-converter",
+  "date-calculator",
+  "text-cleanup",
+  "file-hash",
 ] as const
 
 export type ToolId = (typeof TOOL_IDS)[number]
