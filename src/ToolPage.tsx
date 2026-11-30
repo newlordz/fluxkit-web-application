@@ -69,7 +69,6 @@ import {
   FileText,
   GripVertical,
   Image,
-  Infinity as InfinityIcon,
   Languages,
   Layers,
   LayoutGrid,
@@ -102,6 +101,7 @@ import {
   Stamp,
   Tags,
   Trash2,
+  TriangleAlert,
   Type,
   Undo2,
   Upload,
@@ -225,6 +225,21 @@ import {
   type SessionDocument,
   type MeetingState,
 } from "./services"
+
+import {
+  analyzeTone,
+  checkGrammarAndClarity,
+  generateBlogOutline,
+  generateSubjectLines,
+  type BlogAudience,
+  type BlogDepth,
+  type BlogOutlineResult,
+  type EmailMessageType,
+  type GrammarCheckResult,
+  type GrammarFocus,
+  type SubjectLineResult,
+  type ToneAnalysisResult,
+} from "./aiWritingTools"
 
 import {
   parseEDI,
@@ -893,6 +908,67 @@ const CANCELLABLE_TOOLS = new Set([
   "split-compress",
 ])
 
+function AiInsightCard({
+  label,
+  metric,
+  chips,
+}: {
+  label: string
+  metric: string
+  chips: string[]
+}) {
+  return (
+    <div
+      style={{
+        width: "100%",
+        padding: "14px 16px",
+        borderRadius: "8px",
+        border: "1px solid var(--border)",
+        background: "var(--surface-hover, var(--bg))",
+      }}
+    >
+      <div
+        style={{
+          fontSize: "11px",
+          fontWeight: 600,
+          letterSpacing: "0.08em",
+          textTransform: "uppercase",
+          color: "var(--muted)",
+        }}
+      >
+        {label}
+      </div>
+      <div
+        style={{
+          fontSize: "22px",
+          fontWeight: 700,
+          lineHeight: 1.35,
+          margin: "2px 0 10px",
+          overflowWrap: "anywhere",
+        }}
+      >
+        {metric}
+      </div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+        {chips.map((chip, index) => (
+          <span
+            key={`${chip}-${index}`}
+            style={{
+              fontSize: "12px",
+              padding: "3px 10px",
+              borderRadius: "999px",
+              background: "var(--badge-bg)",
+              border: "1px solid var(--border)",
+            }}
+          >
+            {chip}
+          </span>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 export default function ToolPage({
   tool,
 
@@ -956,10 +1032,24 @@ export default function ToolPage({
 
   const qrStudioRef = useRef<QRCodeStudioModalHandle | null>(null)
 
-  // Keep generated codes in the saved studio design; fall back to the plain
-  // generator when the user has never applied one.
+  const toolSwitchRef = useRef<HTMLDivElement | null>(null)
+
+  // The switcher scrolls horizontally once a family outgrows the line, so keep
+  // the active tab centered instead of leaving it off-screen on deep members.
+  useEffect(() => {
+    const wrap = toolSwitchRef.current
+    const active = wrap?.querySelector<HTMLElement>(".tool-switch-option.active")
+    if (!active) return
+    const frame = requestAnimationFrame(() =>
+      active.scrollIntoView({ inline: "center", block: "nearest" }),
+    )
+    return () => cancelAnimationFrame(frame)
+  }, [tool.id])
+
+  // Keep generated codes in the design saved for this tool; fall back to the
+  // plain generator when the user has never applied one here.
   async function renderStyledQr(payload: string, fallback: string) {
-    if (hasSavedQrDesign() && qrStudioRef.current) {
+    if (hasSavedQrDesign(tool.id) && qrStudioRef.current) {
       try {
         return await qrStudioRef.current.renderValue(payload)
       } catch {
@@ -1307,6 +1397,19 @@ export default function ToolPage({
   )
 
   const [aiEmailResult, setAiEmailResult] = useState<EmailResult | null>(null)
+
+  const [aiGrammarResult, setAiGrammarResult] =
+    useState<GrammarCheckResult | null>(null)
+
+  const [aiToneResult, setAiToneResult] = useState<ToneAnalysisResult | null>(
+    null,
+  )
+
+  const [aiSubjectResult, setAiSubjectResult] =
+    useState<SubjectLineResult | null>(null)
+
+  const [aiOutlineResult, setAiOutlineResult] =
+    useState<BlogOutlineResult | null>(null)
 
   // Interactive Whiteboard state
 
@@ -2586,6 +2689,66 @@ export default function ToolPage({
       })
 
       setAiEmailResult(res)
+
+      return res.formattedReport
+    }
+
+    if (tool.id === "grammar-check") {
+      const focus = (
+        optionA === "grammar" || optionA === "clarity" ? optionA : "all"
+      ) as GrammarFocus
+
+      const res = checkGrammarAndClarity(t, { focus })
+
+      setAiGrammarResult(res)
+
+      return res.formattedReport
+    }
+
+    if (tool.id === "tone-checker") {
+      const res = analyzeTone(t)
+
+      setAiToneResult(res)
+
+      return res.formattedReport
+    }
+
+    if (tool.id === "subject-lines") {
+      const messageType = (
+        ["follow-up", "announcement", "request", "sales", "newsletter"].includes(
+          optionA,
+        )
+          ? optionA
+          : "follow-up"
+      ) as EmailMessageType
+
+      const res = generateSubjectLines(t, {
+        messageType,
+
+        recipient: title || optionB,
+      })
+
+      setAiSubjectResult(res)
+
+      return res.formattedReport
+    }
+
+    if (tool.id === "blog-outline") {
+      const audience = (
+        ["general", "professionals", "beginners", "executives"].includes(optionA)
+          ? optionA
+          : "general"
+      ) as BlogAudience
+
+      const depth = (
+        ["short", "standard", "comprehensive"].includes(optionB)
+          ? optionB
+          : "standard"
+      ) as BlogDepth
+
+      const res = generateBlogOutline(t, { audience, depth })
+
+      setAiOutlineResult(res)
 
       return res.formattedReport
     }
@@ -4351,6 +4514,7 @@ export default function ToolPage({
               className="tool-switch"
               role="group"
               aria-label={`${family.label} tools`}
+              ref={toolSwitchRef}
             >
               {family.members
                 .filter((id) => allTools.some((t) => t.id === id))
@@ -4383,6 +4547,7 @@ export default function ToolPage({
             className="tool-switch"
             role="group"
             aria-label={`${group.label} direction`}
+            ref={toolSwitchRef}
           >
             {converterMemberIds(tool.id).map((id) => {
               const active = id === tool.id
@@ -8117,12 +8282,104 @@ export default function ToolPage({
                   </>
                 )}
 
+                {tool.id === "grammar-check" && (
+                  <label style={{ marginBottom: "8px" }}>
+                    Review focus
+                    <select
+                      value={optionA || "all"}
+                      onChange={(e) => setOptionA(e.target.value)}
+                    >
+                      <option value="all">Grammar, clarity & style</option>
+                      <option value="grammar">Mechanical grammar only</option>
+                      <option value="clarity">Clarity & readability only</option>
+                    </select>
+                  </label>
+                )}
+
+                {tool.id === "subject-lines" && (
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "1fr 1fr",
+                      gap: "12px",
+                      marginBottom: "8px",
+                    }}
+                  >
+                    <label>
+                      Message type
+                      <select
+                        value={optionA || "follow-up"}
+                        onChange={(e) => setOptionA(e.target.value)}
+                      >
+                        <option value="follow-up">Follow-up</option>
+                        <option value="announcement">Announcement</option>
+                        <option value="request">Request</option>
+                        <option value="sales">Sales outreach</option>
+                        <option value="newsletter">Newsletter</option>
+                      </select>
+                    </label>
+                    <label>
+                      Recipient name (optional)
+                      <input
+                        placeholder="e.g. Ama"
+                        value={title}
+                        onChange={(e) => setTitle(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                )}
+
+                {tool.id === "blog-outline" && (
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "1fr 1fr",
+                      gap: "12px",
+                      marginBottom: "8px",
+                    }}
+                  >
+                    <label>
+                      Audience
+                      <select
+                        value={optionA || "general"}
+                        onChange={(e) => setOptionA(e.target.value)}
+                      >
+                        <option value="general">General readers</option>
+                        <option value="professionals">Working professionals</option>
+                        <option value="beginners">Beginners</option>
+                        <option value="executives">Executives</option>
+                      </select>
+                    </label>
+                    <label>
+                      Depth
+                      <select
+                        value={optionB || "standard"}
+                        onChange={(e) => setOptionB(e.target.value)}
+                      >
+                        <option value="short">Short (~800 words)</option>
+                        <option value="standard">Standard (~1,400 words)</option>
+                        <option value="comprehensive">
+                          Comprehensive (~2,200 words)
+                        </option>
+                      </select>
+                    </label>
+                  </div>
+                )}
+
                 <label>
                   {tool.id === "compare"
                     ? "Base Text (Version A)"
                     : tool.id === "email"
                       ? "Key points or notes to include"
-                      : "Source Text or Document Content"}
+                      : tool.id === "grammar-check"
+                        ? "Draft to check"
+                        : tool.id === "tone-checker"
+                          ? "Message to check the tone of"
+                          : tool.id === "subject-lines"
+                            ? "Email context or summary"
+                            : tool.id === "blog-outline"
+                              ? "Blog topic or working title"
+                              : "Source Text or Document Content"}
                   <textarea
                     required
                     rows={8}
@@ -8132,7 +8389,15 @@ export default function ToolPage({
                     placeholder={
                       tool.id === "email"
                         ? "Enter notes or bullet points to synthesize into an email…"
-                        : "Enter or paste text, or load a document from file above…"
+                        : tool.id === "grammar-check"
+                          ? "Paste a paragraph, article, or email you want checked…"
+                          : tool.id === "tone-checker"
+                            ? "Paste the message you are about to send…"
+                            : tool.id === "subject-lines"
+                              ? "Summarize the email in a sentence or two…"
+                              : tool.id === "blog-outline"
+                                ? "e.g. remote onboarding for small teams"
+                                : "Enter or paste text, or load a document from file above…"
                     }
                   />
                 </label>
@@ -11400,7 +11665,19 @@ export default function ToolPage({
                                                                                   : tool.id ===
                                                                                       "email"
                                                                                     ? "Generate Email"
-                                                                                    : `Run ${tool.name}`}
+                                                                                    : tool.id ===
+                                                                                        "grammar-check"
+                                                                                      ? "Check Grammar & Clarity"
+                                                                                      : tool.id ===
+                                                                                          "tone-checker"
+                                                                                        ? "Analyze Tone"
+                                                                                        : tool.id ===
+                                                                                            "subject-lines"
+                                                                                          ? "Generate Subject Lines"
+                                                                                          : tool.id ===
+                                                                                              "blog-outline"
+                                                                                            ? "Generate Titles & Outline"
+                                                                                            : `Run ${tool.name}`}
                 </button>
 
                 {status === "processing" && jobCancellable && (
@@ -11417,32 +11694,8 @@ export default function ToolPage({
                 {tool.id === "qr" && (
                   <button
                     type="button"
-                    className="text-button"
-                    style={{
-                      marginTop: "10px",
-
-                      width: "100%",
-
-                      display: "flex",
-
-                      alignItems: "center",
-
-                      justifyContent: "center",
-
-                      gap: "7px",
-
-                      fontSize: "13px",
-
-                      padding: "9px 12px",
-
-                      border: "1px dashed var(--border)",
-
-                      borderRadius: "8px",
-
-                      color: "var(--accent-text)",
-
-                      background: "var(--surface-hover)",
-                    }}
+                    className="text-button qr-customize-cta"
+                    style={{ marginTop: "10px", width: "100%" }}
                     onClick={() => {
                       let content = value.trim() || "https://masterfilepro.com"
 
@@ -12138,6 +12391,61 @@ export default function ToolPage({
                   </div>
                 )}
 
+                {tool.id === "grammar-check" && aiGrammarResult && (
+                  <AiInsightCard
+                    label="Clarity score"
+                    metric={`${aiGrammarResult.score}/100`}
+                    chips={
+                      aiGrammarResult.issueCount
+                        ? [
+                            `${aiGrammarResult.issueCount} spots to fix`,
+                            `${aiGrammarResult.issues.length} issue types`,
+                            `${aiGrammarResult.averageSentenceWords} words/sentence`,
+                          ]
+                        : [
+                            "No issues found",
+                            `${aiGrammarResult.wordCount} words checked`,
+                          ]
+                    }
+                  />
+                )}
+
+                {tool.id === "tone-checker" && aiToneResult && (
+                  <AiInsightCard
+                    label="Dominant tone"
+                    metric={aiToneResult.dominantTone}
+                    chips={aiToneResult.scores
+                      .slice(0, 3)
+                      .map((tone) => `${tone.tone} ${tone.score}%`)}
+                  />
+                )}
+
+                {tool.id === "subject-lines" && aiSubjectResult && (
+                  <AiInsightCard
+                    label="Recommended subject"
+                    metric={aiSubjectResult.bestPick || "No ideas yet"}
+                    chips={[
+                      `${aiSubjectResult.subjects.length} options`,
+                      `${aiSubjectResult.messageType}`,
+                      ...(aiSubjectResult.recipient
+                        ? [`For ${aiSubjectResult.recipient}`]
+                        : []),
+                    ]}
+                  />
+                )}
+
+                {tool.id === "blog-outline" && aiOutlineResult && (
+                  <AiInsightCard
+                    label="Working outline"
+                    metric={`${aiOutlineResult.titles.length} title ideas`}
+                    chips={[
+                      `${aiOutlineResult.outline.length} sections`,
+                      `~${aiOutlineResult.targetWords.toLocaleString("en-US")} words`,
+                      `${aiOutlineResult.keywords.length} keywords`,
+                    ]}
+                  />
+                )}
+
                 {/* Standard Full Formatted Output Block */}
                 <div
                   style={{
@@ -12355,13 +12663,7 @@ export default function ToolPage({
                       </button>
                       <button
                         type="button"
-                        className="primary"
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: "8px",
-                          fontSize: "12px",
-                        }}
+                        className="text-button qr-customize-cta"
                         onClick={() => {
                           setShowcaseResultTab("qr")
                           setShowQRStudio(true)
@@ -12378,25 +12680,22 @@ export default function ToolPage({
                       src={qr}
                       alt="Generated QR code"
                     />
-                    <div
-                      className={`qr-lifetime-card ${isHostedShowcaseQr ? "is-hosted" : ""}`}
-                    >
-                      <span className="qr-lifetime-icon" aria-hidden="true">
-                        {isHostedShowcaseQr ? <Clock3 size={18} /> : <InfinityIcon size={18} />}
-                      </span>
-                      <div>
-                        <strong>
-                          {isHostedShowcaseQr
-                            ? "Hosted page: 30 days"
-                            : "No QR expiry"}
-                        </strong>
-                        <p>
-                          {isHostedShowcaseQr
-                            ? "The QR symbol keeps working, but its hosted showcase expires 30 days after creation. For a permanent destination, use a URL QR pointing to a page you control."
-                            : "This QR stores its content directly and has no expiry. The linked website, Wi-Fi network, or contact details must remain available."}
-                        </p>
+                    {isHostedShowcaseQr && (
+                      <div className="qr-lifetime-card is-hosted">
+                        <span className="qr-lifetime-icon" aria-hidden="true">
+                          <Clock3 size={18} />
+                        </span>
+                        <div>
+                          <strong>Hosted page: 30 days</strong>
+                          <p>
+                            The QR symbol keeps working, but its hosted showcase
+                            expires 30 days after creation. For a permanent
+                            destination, use a URL QR pointing to a page you
+                            control.
+                          </p>
+                        </div>
                       </div>
-                    </div>
+                    )}
                     <div
                       style={{
                         display: "flex",
@@ -12441,19 +12740,7 @@ export default function ToolPage({
                       {(tool.id === "qr-vcard" || tool.id === "qr-event") && (
                         <button
                           type="button"
-                          className="secondary"
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: "8px",
-                            padding: "12px 17px",
-                            border: "1px solid var(--border)",
-                            borderRadius: "6px",
-                            background: "var(--surface)",
-                            color: "var(--text)",
-                            fontSize: "12px",
-                            fontWeight: 600,
-                          }}
+                          className="text-button qr-customize-cta"
                           onClick={() => setShowQRStudio(true)}
                         >
                           <Sparkles size={16} /> Customize design
@@ -12497,23 +12784,7 @@ export default function ToolPage({
                       )}
                       <button
                         type="button"
-                        className="primary"
-                        style={{
-                          background:
-                            "linear-gradient(135deg, #06204D, var(--accent))",
-
-                          borderColor: "transparent",
-
-                          boxShadow: "0 4px 14px rgba(var(--accent-rgb), 0.3)",
-
-                          display: "inline-flex",
-
-                          alignItems: "center",
-
-                          gap: "8px",
-
-                          cursor: "pointer",
-                        }}
+                        className="text-button qr-customize-cta"
                         onClick={() => {
                           let content =
                             rawQrPayload ||
@@ -12761,6 +13032,77 @@ export default function ToolPage({
                     </span>
                   </div>
                 </div>
+
+                {tool.id === "word-to-pdf" && result.usedLocalFallback && (
+                  <div
+                    role="status"
+                    style={{
+                      display: "flex",
+
+                      alignItems: "flex-start",
+
+                      gap: "10px",
+
+                      width: "100%",
+
+                      marginTop: "14px",
+
+                      padding: "12px 14px",
+
+                      textAlign: "left",
+
+                      borderRadius: "9px",
+
+                      border: "1px solid rgba(234, 179, 8, 0.45)",
+
+                      background: "rgba(234, 179, 8, 0.09)",
+                    }}
+                  >
+                    <TriangleAlert
+                      size={18}
+                      aria-hidden="true"
+                      style={{
+                        flexShrink: 0,
+
+                        marginTop: "1px",
+
+                        color: "#d9a520",
+                      }}
+                    />
+                    <div style={{ minWidth: 0 }}>
+                      <strong
+                        style={{
+                          display: "block",
+
+                          fontSize: "13.5px",
+
+                          fontWeight: 650,
+
+                          color: "var(--text)",
+                        }}
+                      >
+                        Original fonts weren’t kept
+                      </strong>
+                      <p
+                        style={{
+                          marginTop: "4px",
+
+                          fontSize: "12.5px",
+
+                          lineHeight: 1.65,
+
+                          color: "var(--muted)",
+                        }}
+                      >
+                        Cloud Office conversion wasn’t available, so this PDF was
+                        rebuilt in your browser using standard fonts only
+                        (Helvetica, Times or Courier). Sign in with a verified
+                        email to convert again with the cloud engine and keep the
+                        font family from your document.
+                      </p>
+                    </div>
+                  </div>
+                )}
 
                 {result.pieces && result.pieces.length > 1 && (
                   <div
@@ -13700,6 +14042,7 @@ export default function ToolPage({
       {(tool.id === "qr" || tool.id === "qr-vcard" || tool.id === "qr-event") && (
         <QRCodeStudioModal
           ref={qrStudioRef}
+          designScope={tool.id}
           value={rawQrPayload || value.trim() || "https://masterfilepro.com"}
           isOpen={showQRStudio}
           onClose={() => setShowQRStudio(false)}

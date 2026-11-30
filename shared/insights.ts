@@ -87,6 +87,10 @@ export const TOOL_IDS = [
   "date-calculator",
   "text-cleanup",
   "file-hash",
+  "grammar-check",
+  "tone-checker",
+  "subject-lines",
+  "blog-outline",
 ] as const
 
 export type ToolId = (typeof TOOL_IDS)[number]

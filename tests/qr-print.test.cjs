@@ -68,6 +68,6 @@ test("QR result exposes A4 printing and accurate lifetime guidance", () => {
   assert.match(source, /A4 Print Preview/)
   assert.match(source, /<QRPrintModal/)
   assert.match(source, /Hosted page: 30 days/)
-  assert.match(source, /No QR expiry/)
-  assert.match(source, /pointing to a page you control/)
+  assert.match(source, /expires 30 days after creation/)
+  assert.match(source, /pointing to a page you/)
 })

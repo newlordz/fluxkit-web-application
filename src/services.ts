@@ -7497,6 +7497,8 @@ export async function wordToPDF(
     name: `${baseName}-converted.pdf`,
 
     blob: new Blob([new Uint8Array(pdfBytes)], { type: "application/pdf" }),
+
+    usedLocalFallback: !options.localOnly && (isZip || isLegacyDoc),
   }
 }
 

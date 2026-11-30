@@ -6,6 +6,7 @@ import {
   Download,
   Loader2,
   Plus,
+  Sparkles,
   Trash2,
   XCircle,
 } from "lucide-react"
@@ -904,7 +905,7 @@ function QrConnectTool({ onComplete }: { onComplete: (name: string) => void }) {
     try {
       const plainQr = await generateQR(payload)
       let nextQr = plainQr
-      if (hasSavedQrDesign() && studioRef.current) {
+      if (hasSavedQrDesign("qr-connect") && studioRef.current) {
         try {
           nextQr = await studioRef.current.renderValue(payload)
         } catch {
@@ -1028,7 +1029,12 @@ function QrConnectTool({ onComplete }: { onComplete: (name: string) => void }) {
               <button type="button" className="primary" onClick={downloadQr}>
                 <Download size={16} /> Download PNG
               </button>
-              <button type="button" className="text-button" onClick={() => setStudioOpen(true)}>
+              <button
+                type="button"
+                className="text-button qr-customize-cta"
+                onClick={() => setStudioOpen(true)}
+              >
+                <Sparkles size={15} />
                 Customize design &amp; colors
               </button>
             </div>
@@ -1045,6 +1051,7 @@ function QrConnectTool({ onComplete }: { onComplete: (name: string) => void }) {
       </section>
       <QRCodeStudioModal
         ref={studioRef}
+        designScope="qr-connect"
         value={payload || "https://masterfilepro.com"}
         isOpen={studioOpen}
         onClose={() => setStudioOpen(false)}
@@ -1474,6 +1481,18 @@ export default function EverydayToolPage({
 }) {
   const family = toolFamilyFor(tool.id)
   const memberName = (id: string) => allTools.find((item) => item.id === id)?.name ?? id
+  const switchRef = useRef<HTMLDivElement | null>(null)
+
+  // Keep the active tab centered when the strip has to scroll horizontally.
+  useEffect(() => {
+    const wrap = switchRef.current
+    const active = wrap?.querySelector<HTMLElement>(".tool-switch-option.active")
+    if (!active) return
+    const frame = requestAnimationFrame(() =>
+      active.scrollIntoView({ inline: "center", block: "nearest" }),
+    )
+    return () => cancelAnimationFrame(frame)
+  }, [tool.id])
 
   return (
     <div className="page-enter tool-page">
@@ -1500,7 +1519,12 @@ export default function EverydayToolPage({
       <h1>{tool.name}</h1>
       <p className="page-subtitle">{tool.description}</p>
       {family && navigate && (
-        <div className="tool-switch" role="group" aria-label={`${family.label} tools`}>
+        <div
+          className="tool-switch"
+          role="group"
+          aria-label={`${family.label} tools`}
+          ref={switchRef}
+        >
           {family.members
             .filter((id) => allTools.some((item) => item.id === id))
             .map((id) => {

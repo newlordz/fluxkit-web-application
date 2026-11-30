@@ -54,6 +54,8 @@ export interface OutputResult {
   provider?: string
 
   pages?: number
+
+  usedLocalFallback?: boolean
 }
 
 export interface ProcessingJob {

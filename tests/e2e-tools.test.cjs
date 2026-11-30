@@ -395,6 +395,26 @@ test("Tier 2 [QR Code Studio]: uploaded SVG logos keep brand colors and inherit 
   assert.equal(normalizeSvgLogoSource(rasterSource, "#e11d48"), rasterSource)
 })
 
+test("Tier 2 [QR Code Studio]: saved designs are scoped per tool so they cannot leak across QR tools", () => {
+  const design = JSON.stringify({ fgColor: "#00C9B7", hasLogo: true, selectedPresetLogo: "wifi" })
+
+  // The legacy global key keeps working only for the QR Studio tool.
+  const legacy = createLoader("qr", { "masterfilepro-qr-design-v1": design })
+  const { hasSavedQrDesign } = legacy.load("QRCodeStudioModal")
+  assert.equal(hasSavedQrDesign("qr"), true)
+  assert.equal(hasSavedQrDesign("qr-event"), false)
+  assert.equal(hasSavedQrDesign("qr-connect"), false)
+
+  // A scoped design is visible only to the tool that saved it.
+  const scoped = createLoader("qr-event", {
+    "masterfilepro-qr-design-v2:qr-event": design,
+  })
+  const { hasSavedQrDesign: hasScoped } = scoped.load("QRCodeStudioModal")
+  assert.equal(hasScoped("qr-event"), true)
+  assert.equal(hasScoped("qr"), false)
+  assert.equal(hasScoped("qr-vcard"), false)
+})
+
 test("Tier 2 [QR Code Studio]: Email address format validation and URL escaping", () => {
   function formatEmail(email, subject) {
     const content = email.trim()

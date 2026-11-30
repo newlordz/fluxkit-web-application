@@ -40,6 +40,11 @@ export interface QRCodeStudioModalProps {
   isOpen: boolean
   onClose: () => void
   onApply: (dataUrl: string) => void
+  /**
+   * Tool id the design belongs to. Designs are stored per tool so a Wi-Fi code
+   * styled for one page cannot repaint a calendar or vCard code elsewhere.
+   */
+  designScope?: string
 }
 
 export interface QRCodeStudioModalHandle {
@@ -77,7 +82,16 @@ export interface QRDesignState {
   resolution: number
 }
 
-const DESIGN_STORAGE_KEY = "masterfilepro-qr-design-v1"
+const DESIGN_STORAGE_KEY_PREFIX = "masterfilepro-qr-design-v2:"
+
+// The first design storage was global. It is only honoured by the QR Studio
+// tool, where it was most often applied, so older customizations keep working
+// without leaking into the other QR tools.
+const LEGACY_DESIGN_STORAGE_KEY = "masterfilepro-qr-design-v1"
+
+function designStorageKey(scope: string): string {
+  return `${DESIGN_STORAGE_KEY_PREFIX}${scope}`
+}
 
 const DESIGN_DEFAULTS: QRDesignState = {
   colorMode: "solid",
@@ -104,10 +118,12 @@ const DESIGN_DEFAULTS: QRDesignState = {
   resolution: 1000,
 }
 
-function readStoredDesign(): QRDesignState | null {
+function readStoredDesign(scope: string): QRDesignState | null {
   try {
     if (typeof localStorage === "undefined") return null
-    const raw = localStorage.getItem(DESIGN_STORAGE_KEY)
+    const raw =
+      localStorage.getItem(designStorageKey(scope)) ??
+      (scope === "qr" ? localStorage.getItem(LEGACY_DESIGN_STORAGE_KEY) : null)
     if (!raw) return null
     const parsed = JSON.parse(raw)
     if (!parsed || typeof parsed !== "object") return null
@@ -117,14 +133,14 @@ function readStoredDesign(): QRDesignState | null {
   }
 }
 
-export function hasSavedQrDesign(): boolean {
-  return readStoredDesign() !== null
+export function hasSavedQrDesign(scope = "qr"): boolean {
+  return readStoredDesign(scope) !== null
 }
 
-function persistDesign(design: QRDesignState) {
+function persistDesign(scope: string, design: QRDesignState) {
   try {
     if (typeof localStorage !== "undefined") {
-      localStorage.setItem(DESIGN_STORAGE_KEY, JSON.stringify(design))
+      localStorage.setItem(designStorageKey(scope), JSON.stringify(design))
     }
   } catch {
     // Private browsing or full quota: customization still works for this session.
@@ -240,14 +256,17 @@ function loadCanvasImage(src: string): Promise<HTMLImageElement | null> {
 const QRCodeStudioModal = React.forwardRef<
   QRCodeStudioModalHandle,
   QRCodeStudioModalProps
->(function QRCodeStudioModal({ value, isOpen, onClose, onApply }, ref) {
+>(function QRCodeStudioModal(
+  { value, isOpen, onClose, onApply, designScope = "qr" },
+  ref,
+) {
   // Active configuration tabs
   const [activeTab, setActiveTab] =
     useState<"colors" | "shapes" | "logo" | "frame" | "settings">("colors")
 
-  // Start from the design the user last applied, so customizations stick.
+  // Start from the design the user last applied on this tool, so customizations stick.
   const [initialDesign] = useState<QRDesignState>(
-    () => readStoredDesign() || DESIGN_DEFAULTS,
+    () => readStoredDesign(designScope) || DESIGN_DEFAULTS,
   )
 
   // Color options
@@ -1073,9 +1092,9 @@ const QRCodeStudioModal = React.forwardRef<
         setMargin(margin)
         setResolution(resolution)
       }
-      // Save the applied look so it survives closing the studio, switching
-      // tools, and reloading, and is reused by every future QR generation.
-      persistDesign({
+      // Save the applied look so it survives closing the studio and reloading,
+      // and is reused by future generations of this same tool only.
+      persistDesign(designScope, {
         colorMode,
         fgColor,
         fgColor2,
@@ -1177,6 +1196,8 @@ const QRCodeStudioModal = React.forwardRef<
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
+            flexWrap: "wrap",
+            rowGap: "10px",
             background: "var(--bg)",
           }}
         >
@@ -1195,14 +1216,20 @@ const QRCodeStudioModal = React.forwardRef<
             >
               <QrCode size={22} />
             </div>
-            <div>
+            <div style={{ minWidth: 0 }}>
               <div
-                style={{ display: "flex", alignItems: "center", gap: "8px" }}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "8px",
+                  flexWrap: "wrap",
+                  rowGap: "4px",
+                }}
               >
                 <h2
                   id="qr-studio-title"
                   style={{
-                    fontSize: "19px",
+                    fontSize: "21px",
                     fontWeight: 800,
                     margin: 0,
                     letterSpacing: "-0.02em",
@@ -1213,7 +1240,7 @@ const QRCodeStudioModal = React.forwardRef<
                 </h2>
                 <span
                   style={{
-                    fontSize: "11px",
+                    fontSize: "12.5px",
                     fontWeight: 700,
                     padding: "2px 8px",
                     borderRadius: "9999px",
@@ -1229,7 +1256,7 @@ const QRCodeStudioModal = React.forwardRef<
               <p
                 style={{
                   margin: "2px 0 0",
-                  fontSize: "13px",
+                  fontSize: "14.5px",
                   color: "var(--muted)",
                 }}
               >
@@ -1248,7 +1275,7 @@ const QRCodeStudioModal = React.forwardRef<
                 display: "inline-flex",
                 alignItems: "center",
                 gap: "6px",
-                fontSize: "13px",
+                fontSize: "14.5px",
                 padding: "7px 12px",
                 borderRadius: "8px",
                 border: "1px solid var(--border)",
@@ -1315,8 +1342,8 @@ const QRCodeStudioModal = React.forwardRef<
               <div
                 style={{
                   position: "relative",
-                  width: "280px",
-                  height: "280px",
+                  width: "min(280px, 100%)",
+                  aspectRatio: "1 / 1",
                   background: isTransparent
                     ? "repeating-conic-gradient(#e2e8f0 0% 25%, #ffffff 0% 50%) 50% / 16px 16px"
                     : bgColor,
@@ -1342,7 +1369,7 @@ const QRCodeStudioModal = React.forwardRef<
                     }}
                   />
                 ) : (
-                  <div style={{ color: "var(--muted)", fontSize: "13px" }}>
+                  <div style={{ color: "var(--muted)", fontSize: "14.5px" }}>
                     Rendering…
                   </div>
                 )}
@@ -1353,9 +1380,11 @@ const QRCodeStudioModal = React.forwardRef<
                 style={{
                   display: "flex",
                   alignItems: "center",
-                  gap: "10px",
+                  justifyContent: "center",
+                  flexWrap: "wrap",
+                  gap: "8px",
                   marginTop: "18px",
-                  fontSize: "12px",
+                  fontSize: "13.5px",
                   color: "var(--muted)",
                 }}
               >
@@ -1398,7 +1427,7 @@ const QRCodeStudioModal = React.forwardRef<
                   onClick={handleDownloadPNG}
                   style={{
                     padding: "11px 14px",
-                    fontSize: "13.5px",
+                    fontSize: "15px",
                     fontWeight: 600,
                     borderRadius: "10px",
                     display: "flex",
@@ -1416,7 +1445,7 @@ const QRCodeStudioModal = React.forwardRef<
                   onClick={handleDownloadSVG}
                   style={{
                     padding: "11px 14px",
-                    fontSize: "13.5px",
+                    fontSize: "15px",
                     fontWeight: 600,
                     borderRadius: "10px",
                     border: "1px solid var(--border)",
@@ -1440,7 +1469,7 @@ const QRCodeStudioModal = React.forwardRef<
                   style={{
                     flex: 1,
                     padding: "9px 12px",
-                    fontSize: "12.5px",
+                    fontSize: "14px",
                     borderRadius: "8px",
                     border: "1px solid var(--border)",
                     display: "flex",
@@ -1466,7 +1495,7 @@ const QRCodeStudioModal = React.forwardRef<
                   onClick={handleDownloadJPEG}
                   style={{
                     padding: "9px 12px",
-                    fontSize: "12.5px",
+                    fontSize: "14px",
                     borderRadius: "8px",
                     border: "1px solid var(--border)",
                   }}
@@ -1485,7 +1514,7 @@ const QRCodeStudioModal = React.forwardRef<
                   width: "100%",
                   marginTop: "12px",
                   padding: "12px 18px",
-                  fontSize: "14px",
+                  fontSize: "15.5px",
                   fontWeight: 700,
                   borderRadius: "10px",
                   background: "linear-gradient(135deg, #10b981, #059669)",
@@ -1541,7 +1570,7 @@ const QRCodeStudioModal = React.forwardRef<
                       alignItems: "center",
                       gap: "8px",
                       padding: "14px 16px",
-                      fontSize: "13.5px",
+                      fontSize: "15px",
                       fontWeight: isActive ? 700 : 500,
                       color: isActive ? "var(--accent)" : "var(--muted)",
                       border: "none",
@@ -1582,7 +1611,7 @@ const QRCodeStudioModal = React.forwardRef<
                   <div>
                     <label
                       style={{
-                        fontSize: "13.5px",
+                        fontSize: "15px",
                         fontWeight: 700,
                         display: "block",
                         marginBottom: "8px",
@@ -1610,7 +1639,7 @@ const QRCodeStudioModal = React.forwardRef<
                           }
                           style={{
                             padding: "9px 12px",
-                            fontSize: "12.5px",
+                            fontSize: "14px",
                             borderRadius: "8px",
                             border:
                               colorMode === mode.id
@@ -1635,14 +1664,14 @@ const QRCodeStudioModal = React.forwardRef<
                         marginBottom: "8px",
                       }}
                     >
-                      <label style={{ fontSize: "13.5px", fontWeight: 700 }}>
+                      <label style={{ fontSize: "15px", fontWeight: 700 }}>
                         {colorMode === "solid"
                           ? "QR Color"
                           : "Start Gradient Color"}
                       </label>
                       <span
                         style={{
-                          fontSize: "12px",
+                          fontSize: "13.5px",
                           color: "var(--muted)",
                           fontFamily: "monospace",
                         }}
@@ -1682,7 +1711,7 @@ const QRCodeStudioModal = React.forwardRef<
                         style={{
                           width: "120px",
                           padding: "8px 12px",
-                          fontSize: "13px",
+                          fontSize: "14.5px",
                           borderRadius: "8px",
                           border: "1px solid var(--border)",
                           background: "var(--bg)",
@@ -1733,12 +1762,12 @@ const QRCodeStudioModal = React.forwardRef<
                           marginBottom: "8px",
                         }}
                       >
-                        <label style={{ fontSize: "13.5px", fontWeight: 700 }}>
+                        <label style={{ fontSize: "15px", fontWeight: 700 }}>
                           End Gradient Color
                         </label>
                         <span
                           style={{
-                            fontSize: "12px",
+                            fontSize: "13.5px",
                             color: "var(--muted)",
                             fontFamily: "monospace",
                           }}
@@ -1778,7 +1807,7 @@ const QRCodeStudioModal = React.forwardRef<
                           style={{
                             width: "120px",
                             padding: "8px 12px",
-                            fontSize: "13px",
+                            fontSize: "14.5px",
                             borderRadius: "8px",
                             border: "1px solid var(--border)",
                             background: "var(--bg)",
@@ -1836,7 +1865,7 @@ const QRCodeStudioModal = React.forwardRef<
                         marginBottom: "10px",
                       }}
                     >
-                      <label style={{ fontSize: "13.5px", fontWeight: 700 }}>
+                      <label style={{ fontSize: "15px", fontWeight: 700 }}>
                         Background
                       </label>
                       <label
@@ -1844,7 +1873,7 @@ const QRCodeStudioModal = React.forwardRef<
                           display: "flex",
                           alignItems: "center",
                           gap: "6px",
-                          fontSize: "13px",
+                          fontSize: "14.5px",
                           cursor: "pointer",
                         }}
                       >
@@ -1890,7 +1919,7 @@ const QRCodeStudioModal = React.forwardRef<
                             style={{
                               width: "120px",
                               padding: "8px 12px",
-                              fontSize: "13px",
+                              fontSize: "14.5px",
                               borderRadius: "8px",
                               border: "1px solid var(--border)",
                               background: "var(--bg)",
@@ -1945,7 +1974,7 @@ const QRCodeStudioModal = React.forwardRef<
                         marginBottom: "10px",
                       }}
                     >
-                      <label style={{ fontSize: "13.5px", fontWeight: 700 }}>
+                      <label style={{ fontSize: "15px", fontWeight: 700 }}>
                         Corner Eyes Accent Color
                       </label>
                       <label
@@ -1953,7 +1982,7 @@ const QRCodeStudioModal = React.forwardRef<
                           display: "flex",
                           alignItems: "center",
                           gap: "6px",
-                          fontSize: "13px",
+                          fontSize: "14.5px",
                           cursor: "pointer",
                         }}
                       >
@@ -1997,7 +2026,7 @@ const QRCodeStudioModal = React.forwardRef<
                           style={{
                             width: "120px",
                             padding: "8px 12px",
-                            fontSize: "13px",
+                            fontSize: "14.5px",
                             borderRadius: "8px",
                             border: "1px solid var(--border)",
                             background: "var(--bg)",
@@ -2023,7 +2052,7 @@ const QRCodeStudioModal = React.forwardRef<
                   <div>
                     <label
                       style={{
-                        fontSize: "13.5px",
+                        fontSize: "15px",
                         fontWeight: 700,
                         display: "block",
                         marginBottom: "8px",
@@ -2079,7 +2108,7 @@ const QRCodeStudioModal = React.forwardRef<
                           <div
                             style={{
                               fontWeight: 700,
-                              fontSize: "13px",
+                              fontSize: "14.5px",
                               color: "var(--text)",
                             }}
                           >
@@ -2087,7 +2116,7 @@ const QRCodeStudioModal = React.forwardRef<
                           </div>
                           <div
                             style={{
-                              fontSize: "11px",
+                              fontSize: "12.5px",
                               color: "var(--muted)",
                               marginTop: "4px",
                             }}
@@ -2108,7 +2137,7 @@ const QRCodeStudioModal = React.forwardRef<
                   >
                     <label
                       style={{
-                        fontSize: "13.5px",
+                        fontSize: "15px",
                         fontWeight: 700,
                         display: "block",
                         marginBottom: "8px",
@@ -2146,7 +2175,7 @@ const QRCodeStudioModal = React.forwardRef<
                                 ? "rgba(99, 102, 241, 0.08)"
                                 : "var(--surface)",
                             fontWeight: 650,
-                            fontSize: "13px",
+                            fontSize: "14.5px",
                             color: "var(--text)",
                           }}
                         >
@@ -2165,7 +2194,7 @@ const QRCodeStudioModal = React.forwardRef<
                   >
                     <label
                       style={{
-                        fontSize: "13.5px",
+                        fontSize: "15px",
                         fontWeight: 700,
                         display: "block",
                         marginBottom: "8px",
@@ -2203,7 +2232,7 @@ const QRCodeStudioModal = React.forwardRef<
                                 ? "rgba(99, 102, 241, 0.08)"
                                 : "var(--surface)",
                             fontWeight: 650,
-                            fontSize: "13px",
+                            fontSize: "14.5px",
                             color: "var(--text)",
                           }}
                         >
@@ -2240,7 +2269,7 @@ const QRCodeStudioModal = React.forwardRef<
                       <div
                         style={{
                           fontWeight: 700,
-                          fontSize: "14px",
+                          fontSize: "15.5px",
                           color: "var(--text)",
                         }}
                       >
@@ -2248,7 +2277,7 @@ const QRCodeStudioModal = React.forwardRef<
                       </div>
                       <div
                         style={{
-                          fontSize: "12px",
+                          fontSize: "13.5px",
                           color: "var(--muted)",
                           marginTop: "2px",
                         }}
@@ -2306,7 +2335,7 @@ const QRCodeStudioModal = React.forwardRef<
                       <div>
                         <label
                           style={{
-                            fontSize: "13.5px",
+                            fontSize: "15px",
                             fontWeight: 700,
                             display: "block",
                             marginBottom: "8px",
@@ -2335,7 +2364,7 @@ const QRCodeStudioModal = React.forwardRef<
                             onClick={() => fileInputRef.current?.click()}
                             style={{
                               padding: "9px 16px",
-                              fontSize: "13px",
+                              fontSize: "14.5px",
                               fontWeight: 600,
                               borderRadius: "8px",
                               display: "inline-flex",
@@ -2353,7 +2382,7 @@ const QRCodeStudioModal = React.forwardRef<
                               onClick={() => setUploadedLogo(null)}
                               style={{
                                 color: "var(--danger-ink)",
-                                fontSize: "12.5px",
+                                fontSize: "14px",
                                 display: "inline-flex",
                                 alignItems: "center",
                                 gap: "6px",
@@ -2368,7 +2397,7 @@ const QRCodeStudioModal = React.forwardRef<
                           <div
                             style={{
                               marginTop: "8px",
-                              fontSize: "12px",
+                              fontSize: "13.5px",
                               color: "var(--ok-ink)",
                               display: "flex",
                               alignItems: "center",
@@ -2386,7 +2415,7 @@ const QRCodeStudioModal = React.forwardRef<
                         <div>
                           <label
                             style={{
-                              fontSize: "13.5px",
+                              fontSize: "15px",
                               fontWeight: 700,
                               display: "block",
                               marginBottom: "8px",
@@ -2437,7 +2466,7 @@ const QRCodeStudioModal = React.forwardRef<
                                   />
                                   <span
                                     style={{
-                                      fontSize: "11px",
+                                      fontSize: "12.5px",
                                       color: "var(--muted)",
                                     }}
                                   >
@@ -2461,7 +2490,7 @@ const QRCodeStudioModal = React.forwardRef<
                         <div>
                           <label
                             style={{
-                              fontSize: "13px",
+                              fontSize: "14.5px",
                               fontWeight: 700,
                               display: "block",
                               marginBottom: "6px",
@@ -2483,7 +2512,7 @@ const QRCodeStudioModal = React.forwardRef<
                                   style={{
                                     flex: 1,
                                     padding: "8px",
-                                    fontSize: "12px",
+                                    fontSize: "13.5px",
                                     textTransform: "capitalize",
                                     borderRadius: "7px",
                                     border:
@@ -2503,7 +2532,7 @@ const QRCodeStudioModal = React.forwardRef<
                         <div>
                           <label
                             style={{
-                              fontSize: "13px",
+                              fontSize: "14.5px",
                               fontWeight: 700,
                               display: "block",
                               marginBottom: "6px",
@@ -2544,7 +2573,7 @@ const QRCodeStudioModal = React.forwardRef<
                   <div>
                     <label
                       style={{
-                        fontSize: "13.5px",
+                        fontSize: "15px",
                         fontWeight: 700,
                         display: "block",
                         marginBottom: "8px",
@@ -2603,7 +2632,7 @@ const QRCodeStudioModal = React.forwardRef<
                           <div
                             style={{
                               fontWeight: 700,
-                              fontSize: "13px",
+                              fontSize: "14.5px",
                               color: "var(--text)",
                             }}
                           >
@@ -2611,7 +2640,7 @@ const QRCodeStudioModal = React.forwardRef<
                           </div>
                           <div
                             style={{
-                              fontSize: "11px",
+                              fontSize: "12.5px",
                               color: "var(--muted)",
                               marginTop: "4px",
                             }}
@@ -2628,7 +2657,7 @@ const QRCodeStudioModal = React.forwardRef<
                       <div>
                         <label
                           style={{
-                            fontSize: "13px",
+                            fontSize: "14.5px",
                             fontWeight: 700,
                             display: "block",
                             marginBottom: "6px",
@@ -2646,7 +2675,7 @@ const QRCodeStudioModal = React.forwardRef<
                           style={{
                             width: "100%",
                             padding: "10px 14px",
-                            fontSize: "13.5px",
+                            fontSize: "15px",
                             borderRadius: "8px",
                             border: "1px solid var(--border)",
                             background: "var(--bg)",
@@ -2665,7 +2694,7 @@ const QRCodeStudioModal = React.forwardRef<
                         <div>
                           <label
                             style={{
-                              fontSize: "13px",
+                              fontSize: "14.5px",
                               fontWeight: 700,
                               display: "block",
                               marginBottom: "6px",
@@ -2693,7 +2722,7 @@ const QRCodeStudioModal = React.forwardRef<
                         <div>
                           <label
                             style={{
-                              fontSize: "13px",
+                              fontSize: "14.5px",
                               fontWeight: 700,
                               display: "block",
                               marginBottom: "6px",
@@ -2742,10 +2771,10 @@ const QRCodeStudioModal = React.forwardRef<
                         marginBottom: "6px",
                       }}
                     >
-                      <label style={{ fontSize: "13.5px", fontWeight: 700 }}>
+                      <label style={{ fontSize: "15px", fontWeight: 700 }}>
                         Error Correction Level (ECC)
                       </label>
-                      <span style={{ fontSize: "12px", color: "var(--muted)" }}>
+                      <span style={{ fontSize: "13.5px", color: "var(--muted)" }}>
                         {ecl === "H"
                           ? "High (30% Recovery - Recommended)"
                           : ecl === "Q"
@@ -2777,7 +2806,7 @@ const QRCodeStudioModal = React.forwardRef<
                           }
                           style={{
                             padding: "9px 12px",
-                            fontSize: "12.5px",
+                            fontSize: "14px",
                             borderRadius: "8px",
                             border:
                               ecl === item.id
@@ -2809,7 +2838,7 @@ const QRCodeStudioModal = React.forwardRef<
                         marginBottom: "6px",
                       }}
                     >
-                      <label style={{ fontSize: "13.5px", fontWeight: 700 }}>
+                      <label style={{ fontSize: "15px", fontWeight: 700 }}>
                         Margin / Quiet Zone ({margin} modules)
                       </label>
                     </div>
@@ -2833,7 +2862,7 @@ const QRCodeStudioModal = React.forwardRef<
                   >
                     <label
                       style={{
-                        fontSize: "13.5px",
+                        fontSize: "15px",
                         fontWeight: 700,
                         display: "block",
                         marginBottom: "8px",
@@ -2861,7 +2890,7 @@ const QRCodeStudioModal = React.forwardRef<
                           }
                           style={{
                             padding: "10px",
-                            fontSize: "12.5px",
+                            fontSize: "14px",
                             borderRadius: "8px",
                             border:
                               resolution === res.val
