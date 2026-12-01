@@ -2753,6 +2753,145 @@ async function maybeStripPdfMetadata(
     : await stripPdfMetadata(bytes, options?.signal)
 }
 
+/**
+ * Dispatched operator adapters. The pool hands them out only when asked, because
+ * every other custom row has no server-side request adapter.
+ */
+async function nextDispatchableApi(category: string): Promise<any> {
+  const mod = await import("./sessionService").catch(() => null)
+
+  if (!mod?.getSessionToken?.()) return null
+
+  const pool = await getApiPool()
+
+  try {
+    return pool?.getNextAvailableApi?.(category, [], { includeCustom: true }) ?? null
+  } catch {
+    return null
+  }
+}
+
+async function customAdapterFor(api: any): Promise<string | null> {
+  if (!api || api.provider !== "custom") return null
+
+  try {
+    const mod = await import("./apiPoolService")
+
+    return mod.getCustomAdapterId(api)
+  } catch {
+    return null
+  }
+}
+
+async function dispatchableCustomApis(): Promise<any[]> {
+  try {
+    const mod = await import("./apiPoolService")
+
+    // Mirrors the pool's own 5-minute error cooldown so a provider that just
+    // failed is not retried by the fallback pass of the same or next job.
+    const now = Date.now()
+
+    return (mod.getCloudApis("pdf-compression") as any[]).filter(
+      (api) =>
+        api.provider === "custom" &&
+        api.enabled &&
+        api.status !== "exhausted" &&
+        !(
+          api.status === "error" &&
+          api.lastErrorAt &&
+          now - api.lastErrorAt < 5 * 60_000
+        ) &&
+        mod.getCustomAdapterId(api),
+    )
+  } catch {
+    return []
+  }
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = ""
+
+  const chunkSize = 0x8000
+
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(
+      null,
+
+      Array.from(bytes.subarray(i, i + chunkSize)),
+    )
+  }
+
+  return btoa(binary)
+}
+
+async function tryCustomCompress(
+  api: any,
+
+  originalBytes: ArrayBuffer,
+
+  level: string,
+
+  options?: CompressOptions,
+): Promise<Uint8Array | null> {
+  try {
+    const response = await fetchWithDeadline("/api/cloud-apis/dispatch", {
+      method: "POST",
+
+      headers: { "Content-Type": "application/json" },
+
+      signal: options?.signal,
+
+      body: JSON.stringify({
+        apiId: api.id,
+
+        pdfBase64: toBase64(new Uint8Array(originalBytes)),
+
+        level,
+
+        fileName: "document.pdf",
+      }),
+    })
+
+    const data = await response.json().catch(() => ({}))
+
+    const returnedBase64 = data.pdfBase64 || data.compressedBase64
+
+    if (response.ok && (data.success || data.ok) && returnedBase64) {
+      const compressedBinary = atob(returnedBase64)
+
+      const compressedBytes = new Uint8Array(compressedBinary.length)
+
+      for (let i = 0; i < compressedBinary.length; i++) {
+        compressedBytes[i] = compressedBinary.charCodeAt(i)
+      }
+
+      recordApiOutcome(api.id, { success: true })
+
+      return await maybeStripPdfMetadata(compressedBytes, options)
+    }
+
+    recordApiOutcome(api.id, {
+      success: false,
+
+      statusCode: response.status,
+
+      errorMessage: data.error || `HTTP ${response.status}`,
+    })
+  } catch (customErr) {
+    ensureNotCancelled(options?.signal)
+
+    console.warn("Connected API compression error, failing over:", customErr)
+
+    recordApiOutcome(api.id, {
+      success: false,
+
+      errorMessage: String(customErr),
+    })
+  }
+
+  return null
+}
+
 // Billed rescue for compress jobs the in-browser engine could not shrink enough.
 // Runs only after the local bytes exist, and only for a file worth a credit.
 async function cloudCompressRescue(
@@ -2766,7 +2905,27 @@ async function cloudCompressRescue(
 ): Promise<Uint8Array | null> {
   // Adobe Acrobat PDF Services: the higher-fidelity compressor of the two.
 
-  const activeApi = await nextCloudApi("pdf-compression")
+  const activeApi = await nextDispatchableApi("pdf-compression")
+
+  const triedCustom: string[] = []
+
+  // A connected adapter that the operator placed first gets the document before
+  // the built-in paid engines.
+  if (activeApi && (await customAdapterFor(activeApi))) {
+    triedCustom.push(activeApi.id)
+
+    const customBytes = await tryCustomCompress(
+      activeApi,
+
+      originalBytes,
+
+      level,
+
+      options,
+    )
+
+    if (customBytes) return customBytes
+  }
 
   if (activeApi && activeApi.provider === "adobe") {
     try {
@@ -2962,6 +3121,27 @@ async function cloudCompressRescue(
       })
     }
   }
+
+  // The built-in cloud engines declined (or were not first); an enabled operator
+  // adapter is still worth one shot before the local result is served as-is.
+  if (await hasVisitorSession()) {
+    for (const customApi of await dispatchableCustomApis()) {
+      if (triedCustom.includes(customApi.id)) continue
+
+      const customBytes = await tryCustomCompress(
+        customApi,
+
+        originalBytes,
+
+        level,
+
+        options,
+      )
+
+      if (customBytes) return customBytes
+    }
+  }
+
   return null
 }
 
@@ -3604,7 +3784,7 @@ export async function signPDF(
       color: rgb(0.1, 0.2, 0.5),
     })
 
-    page.drawText(`Date: ${signDate} | Verified in Masterfile Pro`, {
+    page.drawText(`Date: ${signDate} | Signed with Masterfile Pro`, {
       x: x + 10,
 
       y: y + 8,

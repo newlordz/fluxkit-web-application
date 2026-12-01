@@ -193,7 +193,7 @@ test("responsive navigation keeps the drawer and mobile state on one breakpoint"
   const app = fs.readFileSync(path.resolve("src/App.tsx"), "utf8")
   const css = fs.readFileSync(path.resolve("src/index.css"), "utf8")
   const drawerStart = css.lastIndexOf("@media (max-width: 960px)")
-  const narrowStart = css.lastIndexOf("@media (max-width: 480px)")
+  const narrowStart = css.indexOf("@media (max-width: 480px)", drawerStart)
   const drawerRules = css.slice(drawerStart, narrowStart)
   const narrowRules = css.slice(narrowStart)
 

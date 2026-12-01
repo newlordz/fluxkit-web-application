@@ -114,6 +114,10 @@
       "destination": "/api/ilovepdf?action=$1"
     },
     {
+      "source": "/api/cloud-apis/dispatch",
+      "destination": "/api/cloud-apis/ping?action=dispatch"
+    },
+    {
       "source": "/api/ocr-space/(.*)",
       "destination": "/api/ocr-space?action=$1"
     },

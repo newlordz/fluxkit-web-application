@@ -36,8 +36,8 @@ export const TOOL_FAMILIES: readonly ToolFamily[] = [
     id: "image-studio",
     label: "Image Studio",
     description:
-      "Crop, resize, compress, or convert a photo — and turn one into a passport-ready ID picture — all processed on this device.",
-    members: ["image-crop", "image-resize", "passport-photo", "image-convert", "image-compressor"],
+      "Crop, resize, compress, convert, or enhance a photo — and turn one into a passport-ready ID picture — all processed on this device.",
+    members: ["image-crop", "image-resize", "passport-photo", "image-convert", "image-compressor", "edit-image"],
   },
   {
     id: "qr-tools",
@@ -57,8 +57,8 @@ export const TOOL_FAMILIES: readonly ToolFamily[] = [
     id: "document-ai",
     label: "Document AI",
     description:
-      "Summarize a document, ask it questions, pull out keywords, read the sentiment, compare two texts, or turn meeting notes into action items — all from one workspace.",
-    members: ["summarize", "ask", "keywords", "sentiment", "compare", "meeting-actions"],
+      "Summarize a document, ask it questions, chat across files in a PDF Space, pull out keywords, read the sentiment, compare two texts, or turn meeting notes into action items — all from one workspace.",
+    members: ["summarize", "ask", "pdf-space", "keywords", "sentiment", "compare", "meeting-actions"],
   },
   {
     id: "edit-sign",
@@ -92,8 +92,15 @@ export const TOOL_FAMILIES: readonly ToolFamily[] = [
     id: "format-converters",
     label: "Format Converters",
     description:
-      "Convert between common formats, including CSV spreadsheets, EDI files, and Windows scripts — one home for every specialist converter.",
-    members: ["convert", "edi-convert", "csv-convert", "batch-convert"],
+      "Convert between common formats, export PDFs to other file types, and handle specialist CSV, EDI, and script conversions — one home for every converter.",
+    members: ["convert", "export-pdf", "edi-convert", "csv-convert", "batch-convert"],
+  },
+  {
+    id: "study-tools",
+    label: "Study & Spaces",
+    description:
+      "Turn class materials into study guides, flashcards, quizzes, mind maps, and recaps — or open a Student Space to work across your sources.",
+    members: ["student-space", "study-guide", "flashcards", "quiz", "mind-map", "video-summary"],
   },
   {
     id: "workspace",

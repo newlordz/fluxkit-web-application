@@ -80,6 +80,36 @@ function sanitizeApi(api: CloudApiConfig): CloudApiConfig {
 // again from a saved copy or a leftover database row.
 const RETIRED_ENGINE_IDS = ["cloudconvert-api", "convertapi"]
 
+// Operator endpoints that the server can actually dispatch to. Mirrors
+// server/_lib/customAdapters.ts; an endpoint missing here stays inert in the pool.
+const DISPATCHABLE_CUSTOM_ADAPTERS: Record<string, string> = {
+  "api.cloudconvert.com": "cloudconvert",
+  "api.pdf.co": "pdfco",
+}
+
+export function getCustomAdapterId(api: CloudApiConfig): string | null {
+  if (api.provider !== "custom" || !api.endpoint) return null
+  try {
+    return (
+      DISPATCHABLE_CUSTOM_ADAPTERS[new URL(api.endpoint).hostname.toLowerCase()] ||
+      null
+    )
+  } catch {
+    return null
+  }
+}
+
+export function isDispatchableEndpoint(endpoint?: string): boolean {
+  if (!endpoint) return false
+  try {
+    return Boolean(
+      DISPATCHABLE_CUSTOM_ADAPTERS[new URL(endpoint).hostname.toLowerCase()],
+    )
+  } catch {
+    return false
+  }
+}
+
 const b64 = (s: string) => {
   try {
     if (typeof atob !== "undefined") return atob(s)
@@ -498,6 +528,9 @@ export async function saveCloudApis(
 
     if (res && res.ok) {
       syncedToServer = true
+      try {
+        localStorage.removeItem(UNSYNCED_KEY)
+      } catch {}
     }
 
     return { ok: true, syncedToServer }
@@ -506,6 +539,83 @@ export async function saveCloudApis(
 
     return { ok: false, syncedToServer: false }
   }
+}
+
+// A failed write must not be forgotten by the next page load: syncCloudApisWithServer
+// otherwise replaces the operator's ordering with whatever the server still holds.
+const UNSYNCED_KEY = "masterfilepro_cloud_apis_unsynced"
+const markUnsynced = () => {
+  try {
+    localStorage.setItem(UNSYNCED_KEY, "1")
+  } catch {}
+}
+export const hasUnsyncedApiOrder = (): boolean => {
+  try {
+    return localStorage.getItem(UNSYNCED_KEY) === "1"
+  } catch {
+    return false
+  }
+}
+
+type PriorityScope = "all" | "enabled"
+
+// Rewrite priorities 1..n in display order so every row has a unique slot.
+// With scope "enabled", paused providers are parked after the live ones.
+function normalizeCategoryPriorities(
+  all: CloudApiConfig[],
+  category: string | undefined,
+  scope: PriorityScope,
+): void {
+  const pool = category ? all.filter((a) => a.category === category) : all
+  const ordered = [...pool].sort((a, b) => a.priority - b.priority)
+  const preferred = scope === "enabled" ? ordered.filter((a) => a.enabled) : ordered
+  const rest = scope === "enabled" ? ordered.filter((a) => !a.enabled) : []
+
+  for (const [index, item] of [...preferred, ...rest].entries()) {
+    const orig = all.find((a) => a.id === item.id)
+    if (orig) orig.priority = index + 1
+  }
+}
+
+/**
+ * Move an API to an exact 1-based position inside its category.
+ * The rail passes scope "enabled" so positions line up with the providers it
+ * actually renders; the category card list passes "all" because it shows paused
+ * providers too.
+ */
+export async function setApiPriorityPosition(
+  apiId: string,
+  targetPosition: number,
+  category?: string,
+  scope: PriorityScope = "all",
+): Promise<{ apis: CloudApiConfig[]; syncedToServer: boolean }> {
+  const all = getCloudApis()
+  const targetApi = all.find((a) => a.id === apiId)
+  if (!targetApi) return { apis: all, syncedToServer: true }
+
+  const cat = category || targetApi.category
+  const pool = all.filter((a) => a.category === cat)
+  const list = (scope === "enabled" ? pool.filter((a) => a.enabled) : pool).sort(
+    (a, b) => a.priority - b.priority,
+  )
+
+  const currentIndex = list.findIndex((a) => a.id === apiId)
+  if (currentIndex === -1) return { apis: all, syncedToServer: true }
+
+  const targetIndex = Math.max(0, Math.min(list.length - 1, targetPosition - 1))
+  if (currentIndex !== targetIndex) {
+    const [moved] = list.splice(currentIndex, 1)
+    list.splice(targetIndex, 0, moved)
+    // Carry the reordered sequence back before normalizing ties.
+    list.forEach((item, index) => {
+      item.priority = index + 1
+    })
+    normalizeCategoryPriorities(all, cat, scope)
+  }
+
+  const result = await saveCloudApis(all)
+  if (!result.syncedToServer) markUnsynced()
+  return { apis: getCloudApis(), syncedToServer: result.syncedToServer }
 }
 
 /**
@@ -518,20 +628,25 @@ export async function moveApiPriority(
   direction: "up" | "down",
 
   category?: string,
-): Promise<CloudApiConfig[]> {
+
+  scope: PriorityScope = "all",
+): Promise<{ apis: CloudApiConfig[]; syncedToServer: boolean }> {
   const all = getCloudApis()
 
-  const list = category ? all.filter((a) => a.category === category) : all
+  const pool = category ? all.filter((a) => a.category === category) : all
+  const list = scope === "enabled" ? pool.filter((a) => a.enabled) : pool
 
   const sorted = [...list].sort((a, b) => a.priority - b.priority)
 
   const index = sorted.findIndex((a) => a.id === apiId)
 
-  if (index === -1) return all
+  if (index === -1) return { apis: all, syncedToServer: true }
 
   const targetIndex = direction === "up" ? index - 1 : index + 1
 
-  if (targetIndex < 0 || targetIndex >= sorted.length) return all
+  if (targetIndex < 0 || targetIndex >= sorted.length) {
+    return { apis: all, syncedToServer: true }
+  }
 
   // Swap priorities
 
@@ -541,17 +656,13 @@ export async function moveApiPriority(
 
   sorted[targetIndex].priority = tempPriority
 
-  // Merge back into all
+  // Normalize so equal/stale priorities cannot make the move a no-op on screen.
+  normalizeCategoryPriorities(all, category, scope)
 
-  for (const item of sorted) {
-    const orig = all.find((a) => a.id === item.id)
+  const result = await saveCloudApis(all)
+  if (!result.syncedToServer) markUnsynced()
 
-    if (orig) orig.priority = item.priority
-  }
-
-  await saveCloudApis(all)
-
-  return getCloudApis()
+  return { apis: getCloudApis(), syncedToServer: result.syncedToServer }
 }
 
 /**
@@ -568,11 +679,22 @@ export function getNextAvailableApi(
   category: string,
 
   excludeIds: string[] = [],
+
+  options: { includeCustom?: boolean } = {},
 ): CloudApiConfig | null {
   const apis = getCloudApis(category)
 
   for (const api of apis) {
     if (!api.enabled) continue
+
+    // Dispatched operator endpoints join the pool only when the caller asked for
+    // them. Every other custom row has no request adapter, so letting one occupy
+    // the top slot would shadow the engines the tools can actually call.
+    if (
+      api.provider === "custom" &&
+      (!options.includeCustom || !getCustomAdapterId(api))
+    )
+      continue
 
     if (excludeIds.includes(api.id)) continue
 
@@ -900,6 +1022,15 @@ export async function syncCloudApisWithServer(): Promise<CloudApiConfig[]> {
       const data = await res.json()
 
       if (Array.isArray(data.apis) && data.apis.length > 0) {
+        // A priority change that never reached the server must not be replaced by
+        // the stale server order on the next visit; push the local order instead.
+        if (hasUnsyncedApiOrder()) {
+          const local = getCloudApis()
+          await saveCloudApis(local)
+          if (hasUnsyncedApiOrder()) return local
+          return getCloudApis()
+        }
+
         const merged = data.apis
           .filter((srvApi: CloudApiConfig) => !RETIRED_ENGINE_IDS.includes(srvApi.id))
           .map(sanitizeApi)
@@ -927,6 +1058,8 @@ export async function syncCloudApisWithServer(): Promise<CloudApiConfig[]> {
 if (typeof window !== "undefined") {
   ;(window as any).__masterfileproApiPool = {
     getNextAvailableApi,
+
+    getCustomAdapterId,
 
     recordApiOutcome,
 

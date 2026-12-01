@@ -183,6 +183,41 @@ function persist(key: string, value: string) {
   }
 }
 
+const SCROLL_POSITIONS_KEY = "masterfilepro_scroll_positions_v1"
+
+// The admin panel rewrites the hash to #admin-<tab> via replaceState, which App
+// never sees as a page change, so a reload can resolve "admin-apis" while the
+// position was stored under "admin". All admin tabs share one scroll surface.
+function scrollKeyFor(pageId: string): string {
+  return pageId.startsWith("admin") ? "admin" : pageId
+}
+
+function readScrollPositions(): Map<string, number> {
+  try {
+    const raw = window.sessionStorage?.getItem(SCROLL_POSITIONS_KEY)
+    if (!raw) return new Map()
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const map = new Map<string, number>()
+    for (const [pageId, value] of Object.entries(parsed || {})) {
+      if (typeof value === "number" && value > 0) map.set(pageId, value)
+    }
+    return map
+  } catch {
+    return new Map()
+  }
+}
+
+function writeScrollPositions(positions: Map<string, number>) {
+  try {
+    window.sessionStorage?.setItem(
+      SCROLL_POSITIONS_KEY,
+      JSON.stringify(Object.fromEntries(positions)),
+    )
+  } catch {
+    /* Storage may be unavailable in private browser contexts. */
+  }
+}
+
 const navItems = [
   { id: "overview", name: "Overview", icon: LayoutDashboard },
 
@@ -841,12 +876,23 @@ export default function App() {
 
   const isRestoringScroll = useRef(false)
 
+  // Reloads start from a fresh ref, so hydrate the positions saved for this
+  // tab before the restore effect below runs.
+
+  useEffect(() => {
+    pageScrollPositions.current = readScrollPositions()
+  }, [])
+
   // Continuously record scroll position of the active page (unless currently restoring)
 
   useEffect(() => {
     if (typeof window === "undefined") return
 
     let ticking = false
+
+    let lastPersisted = 0
+
+    const persistNow = () => writeScrollPositions(pageScrollPositions.current)
 
     const handleScroll = () => {
       if (isRestoringScroll.current) return
@@ -857,7 +903,15 @@ export default function App() {
             const currentY =
               window.scrollY || document.documentElement.scrollTop || 0
 
-            pageScrollPositions.current.set(page, currentY)
+            pageScrollPositions.current.set(scrollKeyFor(page), currentY)
+
+            const now = performance.now()
+
+            if (now - lastPersisted > 250) {
+              lastPersisted = now
+
+              persistNow()
+            }
           }
 
           ticking = false
@@ -869,7 +923,13 @@ export default function App() {
 
     window.addEventListener("scroll", handleScroll, { passive: true })
 
-    return () => window.removeEventListener("scroll", handleScroll)
+    window.addEventListener("pagehide", persistNow)
+
+    return () => {
+      window.removeEventListener("scroll", handleScroll)
+
+      window.removeEventListener("pagehide", persistNow)
+    }
   }, [page])
 
   // Restore scroll position whenever `page` changes
@@ -884,14 +944,36 @@ export default function App() {
 
       window.scrollTo({ top: 0, behavior: "instant" })
     } else {
-      const savedY = pageScrollPositions.current.get(page)
+      const savedY = pageScrollPositions.current.get(scrollKeyFor(page))
 
       if (typeof savedY === "number" && savedY > 0) {
         isRestoringScroll.current = true
 
         let attempts = 0
 
-        const maxAttempts = 8
+        const maxAttempts = 40
+
+        let timer: ReturnType<typeof setTimeout> | null = null
+
+        // Lazy chunks and admin data can arrive after the first paint, so keep
+        // retrying briefly; also stop fighting the visitor if they scroll.
+        const stop = () => {
+          isRestoringScroll.current = false
+
+          if (timer) clearTimeout(timer)
+
+          window.removeEventListener("wheel", stop)
+
+          window.removeEventListener("touchstart", stop)
+
+          window.removeEventListener("keydown", stop)
+        }
+
+        window.addEventListener("wheel", stop, { passive: true })
+
+        window.addEventListener("touchstart", stop, { passive: true })
+
+        window.addEventListener("keydown", stop)
 
         const restore = () => {
           window.scrollTo({ top: savedY, behavior: "instant" })
@@ -907,17 +989,17 @@ export default function App() {
               savedY + window.innerHeight ||
             attempts >= maxAttempts
           ) {
-            requestAnimationFrame(() => {
-              isRestoringScroll.current = false
-            })
-          } else {
-            requestAnimationFrame(restore)
+            stop()
+
+            return
           }
+
+          timer = setTimeout(restore, attempts < 8 ? 16 : 60)
         }
 
-        requestAnimationFrame(restore)
-      } else {
-        isRestoringScroll.current = false
+        timer = setTimeout(restore, 0)
+
+        return stop
       }
     }
   }, [page])
@@ -929,7 +1011,9 @@ export default function App() {
       const currentScroll =
         window.scrollY || document.documentElement.scrollTop || 0
 
-      pageScrollPositions.current.set(page, currentScroll)
+      pageScrollPositions.current.set(scrollKeyFor(page), currentScroll)
+
+      writeScrollPositions(pageScrollPositions.current)
     }
 
     if (initialFiles && initialFiles.length > 0) {
@@ -1798,7 +1882,9 @@ export default function App() {
           {page === "overview" ? (
             <Overview navigate={navigate} activity={activity} />
           ) : ["all", "files", "qr-tools", "ai", "audio"].includes(page) ? (
-            <div className="page-enter">
+            <div
+              className={`page-enter${page === "qr-tools" ? " qr-hub" : ""}`}
+            >
               <div className="eyebrow">THE TOOLKIT</div>
               <h1>
                 {page === "all" ? "A tool for every next step." : heading}

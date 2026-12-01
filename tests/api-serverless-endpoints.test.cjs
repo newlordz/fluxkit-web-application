@@ -887,6 +887,182 @@ test("API Cloud APIs: POST /api/cloud-apis/ping requires an administrator sessio
   assert.equal(res._getData().ok, false)
 })
 
+test("API Cloud: custom dispatch routes PDF.co through the adapter and records usage", async () => {
+  const calls = []
+  const completions = []
+  const reservations = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url)
+    calls.push({ url: u, method: init.method || "GET", headers: init.headers || {} })
+    if (u.includes("/v1/file/upload/get-presigned-url")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          error: false,
+          presignedUrl: "https://s3.example.test/upload?signed=1",
+          url: "https://pdfco-temp.example.test/input.pdf",
+        }),
+      }
+    }
+    if (u === "https://s3.example.test/upload?signed=1") {
+      return { ok: true, status: 200, json: async () => ({}) }
+    }
+    if (u === "https://api.pdf.co/v2/pdf/compress") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          error: false,
+          url: "https://pdfco-temp.example.test/out.pdf",
+        }),
+      }
+    }
+    if (u === "https://pdfco-temp.example.test/out.pdf") {
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => Buffer.from("%PDF-1.4 compressed", "latin1"),
+      }
+    }
+    throw new Error(`unexpected fetch ${u}`)
+  }
+
+  try {
+    const handler = loadHandler("api/cloud-apis/ping.ts", {
+      "../../server/_lib/auth.ts": { requireActiveUser: async () => ({ id: "usr_member", email_verified: true }) },
+      "../../server/_lib/db.ts": { cors: () => {} },
+      "../../server/_lib/gateway.ts": {
+        requirePaidAccess: async () => ({ id: "usr_member" }),
+        readPaidBody: async (req) => req.body,
+      },
+      "../../server/_lib/providers.ts": {
+        getCustomApiRow: async () => ({
+          id: "custom-pdfco",
+          endpoint: "https://api.pdf.co/v1",
+          apiKey: "pdfco-secret-key",
+          monthlyQuota: 500,
+          enabled: true,
+        }),
+        reserveApiCallForKey: async (...args) => {
+          reservations.push(args)
+          return { ok: true, usageId: "usage-pdfco-1" }
+        },
+        completeApiCall: async (...args) => {
+          completions.push(args)
+        },
+      },
+    })
+
+    const pdf = Buffer.from("%PDF-1.7 original", "latin1").toString("base64")
+    const { req, res } = createMockReqRes({
+      method: "POST",
+      query: { action: "dispatch" },
+      body: {
+        apiId: "custom-pdfco",
+        operation: "compress",
+        level: "extreme",
+        fileName: "report.pdf",
+        fileBase64: pdf,
+      },
+    })
+
+    await handler(req, res)
+    const data = res._getData()
+
+    assert.equal(res._getStatus(), 200, JSON.stringify(data))
+    assert.equal(data.ok, true)
+    assert.equal(data.provider, "pdfco")
+    assert.equal(data.apiId, "custom-pdfco")
+    assert.equal(Buffer.from(data.base64, "base64").toString("latin1"), "%PDF-1.4 compressed")
+    assert.deepEqual(reservations.map((r) => r.slice(0, 3)), [["custom-pdfco", "compress", "usr_member"]])
+    assert.deepEqual(completions, [["usage-pdfco-1", "success"]])
+
+    const presign = calls.find((c) => c.url.includes("/get-presigned-url"))
+    assert.equal(presign.headers["x-api-key"], "pdfco-secret-key")
+    const compress = calls.find((c) => c.url === "https://api.pdf.co/v2/pdf/compress")
+    assert.equal(compress.headers["x-api-key"], "pdfco-secret-key")
+    const upload = calls.find((c) => c.url.startsWith("https://s3.example.test/upload"))
+    assert.equal(upload.headers["x-api-key"], undefined)
+    assert.equal(upload.headers["Authorization"], undefined)
+    const download = calls.find((c) => c.url === "https://pdfco-temp.example.test/out.pdf")
+    assert.equal(download.headers["x-api-key"], undefined)
+    assert.equal(download.headers["Authorization"], undefined)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test("API Cloud: custom dispatch surfaces PDF.co 429 as quota exhaustion", async () => {
+  const completions = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/v1/file/upload/get-presigned-url")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ error: false, presignedUrl: "https://s3.example.test/up", url: "https://pdfco-temp.example.test/in.pdf" }),
+      }
+    }
+    if (u === "https://s3.example.test/up") {
+      return { ok: true, status: 200, json: async () => ({}) }
+    }
+    if (u === "https://api.pdf.co/v2/pdf/compress") {
+      return {
+        ok: false,
+        status: 429,
+        json: async () => ({ error: true, message: "Credits limit reached" }),
+      }
+    }
+    throw new Error(`unexpected fetch ${u}`)
+  }
+
+  try {
+    const handler = loadHandler("api/cloud-apis/ping.ts", {
+      "../../server/_lib/auth.ts": { requireActiveUser: async () => ({ id: "usr_member", email_verified: true }) },
+      "../../server/_lib/db.ts": { cors: () => {} },
+      "../../server/_lib/gateway.ts": {
+        requirePaidAccess: async () => ({ id: "usr_member" }),
+        readPaidBody: async (req) => req.body,
+      },
+      "../../server/_lib/providers.ts": {
+        getCustomApiRow: async () => ({
+          id: "custom-pdfco",
+          endpoint: "https://api.pdf.co/v1",
+          apiKey: "pdfco-secret-key",
+          monthlyQuota: 500,
+          enabled: true,
+        }),
+        reserveApiCallForKey: async () => ({ ok: true, usageId: "usage-pdfco-429" }),
+        completeApiCall: async (...args) => { completions.push(args) },
+      },
+    })
+
+    const { req, res } = createMockReqRes({
+      method: "POST",
+      query: { action: "dispatch" },
+      body: {
+        apiId: "custom-pdfco",
+        operation: "compress",
+        level: "standard",
+        fileName: "report.pdf",
+        fileBase64: Buffer.from("%PDF-1.7 original", "latin1").toString("base64"),
+      },
+    })
+
+    await handler(req, res)
+    const data = res._getData()
+
+    assert.equal(res._getStatus(), 429, JSON.stringify(data))
+    assert.equal(data.code, "quota_exhausted")
+    assert.deepEqual(completions, [["usage-pdfco-429", "error"]])
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
 // ---------------------------------------------------------------------------
 // Paid cloud proxies: session, quota and payload gates
 // ---------------------------------------------------------------------------

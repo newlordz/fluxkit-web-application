@@ -44,7 +44,17 @@ const { tools } = loadSource("config")
 const toolById = new Map(tools.map((tool) => [tool.id, tool]))
 
 test("every tool family points at real, available tools with a known head", () => {
-  assert.equal(families.TOOL_FAMILIES.length, 12)
+  assert.equal(families.TOOL_FAMILIES.length, 13)
+  const study = families.TOOL_FAMILIES.find((family) => family.id === "study-tools")
+  assert.ok(study, "study-tools family")
+  assert.deepEqual(Array.from(study.members), [
+    "student-space",
+    "study-guide",
+    "flashcards",
+    "quiz",
+    "mind-map",
+    "video-summary",
+  ])
   for (const family of families.TOOL_FAMILIES) {
     const present = family.members.filter((id) => toolById.has(id))
     assert.ok(present.includes(family.members[0]), family.id)

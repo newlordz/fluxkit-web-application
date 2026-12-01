@@ -55,7 +55,7 @@ const expectedHidden =
 test("the catalog exposes one card per merged group and standalone tool", () => {
   assert.equal(entries.length, tools.length - expectedHidden)
   assert.equal(new Set(entries.map((entry) => entry.id)).size, entries.length)
-  assert.equal(entries.filter((entry) => entry.badge).length, 16)
+  assert.equal(entries.filter((entry) => entry.badge).length, 17)
 })
 
 test("merged cards carry their group label, blurb and badge", () => {
@@ -80,6 +80,7 @@ test("merged cards carry their group label, blurb and badge", () => {
     "passport-photo",
     "image-convert",
     "image-compressor",
+    "edit-image",
   ].filter((id) => toolIds.has(id))
   assert.deepEqual(Array.from(image.memberIds), imageMembers)
   assert.equal(image.badge, `${imageMembers.length} TOOLS`)
@@ -106,11 +107,16 @@ test("merged cards carry their group label, blurb and badge", () => {
 
   const docAi = entries.find((entry) => entry.id === "summarize")
   assert.equal(docAi.name, "Document AI")
-  assert.equal(docAi.badge, "6 TOOLS")
-  assert.deepEqual(
-    Array.from(docAi.memberIds),
-    ["summarize", "ask", "keywords", "sentiment", "compare", "meeting-actions"],
-  )
+  assert.equal(docAi.badge, "7 TOOLS")
+  assert.deepEqual(Array.from(docAi.memberIds), [
+    "summarize",
+    "ask",
+    "pdf-space",
+    "keywords",
+    "sentiment",
+    "compare",
+    "meeting-actions",
+  ])
 
   const edit = entries.find((entry) => entry.id === "edit-pdf")
   assert.equal(edit.name, "Edit & Sign PDF")
@@ -143,10 +149,18 @@ test("merged cards carry their group label, blurb and badge", () => {
 
   const formats = entries.find((entry) => entry.id === "convert")
   assert.equal(formats.name, "Format Converters")
-  assert.equal(formats.badge, "4 TOOLS")
+  assert.equal(formats.badge, "5 TOOLS")
   assert.deepEqual(
     Array.from(formats.memberIds),
-    ["convert", "edi-convert", "csv-convert", "batch-convert"],
+    ["convert", "export-pdf", "edi-convert", "csv-convert", "batch-convert"],
+  )
+
+  const study = entries.find((entry) => entry.id === "student-space")
+  assert.equal(study.name, "Study & Spaces")
+  assert.equal(study.badge, "6 TOOLS")
+  assert.deepEqual(
+    Array.from(study.memberIds),
+    ["student-space", "study-guide", "flashcards", "quiz", "mind-map", "video-summary"],
   )
 
   const workspace = entries.find((entry) => entry.id === "documents")

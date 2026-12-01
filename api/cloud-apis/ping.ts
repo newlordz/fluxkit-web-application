@@ -181,6 +181,15 @@ const PROVIDER_SPECS: Record<string, ProviderSpec> = {
 }
 
 export default async function handler(req: any, res: any) {
+  // Operator-connected providers are dispatched through this same function so the
+  // Hobby plan's twelve-function ceiling is not exceeded. Imported lazily so the
+  // probe path keeps its small, testable import graph.
+  if (String(req.query?.action || "") === "dispatch") {
+    const { handleCustomDispatch } = await import("../../server/_lib/customDispatch.ts")
+    await handleCustomDispatch(req, res)
+    return
+  }
+
   res.setHeader("Access-Control-Allow-Credentials", "true")
   res.setHeader("Access-Control-Allow-Origin", "*")
   res.setHeader("Access-Control-Allow-Methods", "POST,OPTIONS")

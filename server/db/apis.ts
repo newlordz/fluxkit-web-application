@@ -83,8 +83,15 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       await transact(async (sql) => {
         for (const api of incoming) {
           if (!api?.id || !api?.provider) continue
-          const maskedIncoming = (value: unknown) =>
-            typeof value === "string" && value.includes("••••")
+          // Empty and masked values both mean "leave the stored secret alone".
+          // Admins hydrate the form from redacted rows, so a blank field must
+          // never null out a live credential.
+          const nextSecret = (value: unknown) =>
+            typeof value === "string" &&
+            value.trim() &&
+            !value.includes("••••")
+              ? value.trim()
+              : null
 
           await sql(
             `insert into api_keys
@@ -117,15 +124,15 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
               api.enabled !== false,
               api.description ?? null,
               api.dashboardUrl ?? null,
-              maskedIncoming(api.apiKey) ? null : (api.apiKey ?? null),
-              maskedIncoming(api.clientSecret) ? null : (api.clientSecret ?? null),
+              nextSecret(api.apiKey),
+              nextSecret(api.clientSecret),
               api.endpoint ?? null,
               Number(api.monthlyQuota ?? 0),
               String(api.status ?? "active"),
               api.isFreeTier === true,
               Number(api.freeCreditResetDay ?? 1),
-              maskedIncoming(api.apiKey) ? null : (api.apiKey ?? null),
-              maskedIncoming(api.clientSecret) ? null : (api.clientSecret ?? null),
+              nextSecret(api.apiKey),
+              nextSecret(api.clientSecret),
             ],
           )
         }

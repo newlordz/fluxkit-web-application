@@ -7,6 +7,7 @@ import ImageTablePreview from "./ImageTablePreview"
 import PassportPhotoStudio from "./PassportPhotoStudio"
 
 import ImageEditorStudio from "./ImageEditorStudio"
+import ImageEnhanceStudio from "./ImageEnhanceStudio"
 
 import HumanizerStudio from "./HumanizerStudio"
 
@@ -64,6 +65,7 @@ import {
   Eye,
   EyeOff,
   FileArchive,
+  FileOutput,
   FileCheck2,
   FileSpreadsheet,
   FileText,
@@ -240,6 +242,23 @@ import {
   type SubjectLineResult,
   type ToneAnalysisResult,
 } from "./aiWritingTools"
+
+import {
+  answerFromSources,
+  buildStudentSpace,
+  generateFlashcards,
+  generateMindMap,
+  generateQuiz,
+  generateStudyGuide,
+  generateVideoSummary,
+  type FlashcardsResult,
+  type MindMapResult,
+  type QuizResult,
+  type SpaceAnswerResult,
+  type StudentSpaceResult,
+  type StudyGuideResult,
+  type VideoSummaryResult,
+} from "./studyTools"
 
 import {
   parseEDI,
@@ -995,7 +1014,7 @@ export default function ToolPage({
   // State
 
   const [files, setFiles] = useState<File[]>(() =>
-    ["passport-photo", "image-crop", "image-resize"].includes(tool.id)
+    ["passport-photo", "image-crop", "image-resize", "edit-image"].includes(tool.id)
       ? (initialFiles || []).slice(0, 1)
       : initialFiles || [],
   )
@@ -1410,6 +1429,18 @@ export default function ToolPage({
 
   const [aiOutlineResult, setAiOutlineResult] =
     useState<BlogOutlineResult | null>(null)
+  const [studyGuideResult, setStudyGuideResult] =
+    useState<StudyGuideResult | null>(null)
+  const [flashcardsResult, setFlashcardsResult] =
+    useState<FlashcardsResult | null>(null)
+  const [quizResult, setQuizResult] = useState<QuizResult | null>(null)
+  const [mindMapResult, setMindMapResult] = useState<MindMapResult | null>(null)
+  const [videoSummaryResult, setVideoSummaryResult] =
+    useState<VideoSummaryResult | null>(null)
+  const [spaceAnswerResult, setSpaceAnswerResult] =
+    useState<SpaceAnswerResult | null>(null)
+  const [studentSpaceResult, setStudentSpaceResult] =
+    useState<StudentSpaceResult | null>(null)
 
   // Interactive Whiteboard state
 
@@ -1915,7 +1946,7 @@ export default function ToolPage({
 
   useEffect(() => {
     if (initialFiles && initialFiles.length > 0) {
-      const isSingleImageTool = ["passport-photo", "image-crop", "image-resize"].includes(tool.id)
+      const isSingleImageTool = ["passport-photo", "image-crop", "image-resize", "edit-image"].includes(tool.id)
       const stagedFiles = isSingleImageTool ? initialFiles.slice(0, 1) : initialFiles
       const stagedImage = stagedFiles[0]
       if (
@@ -1964,6 +1995,8 @@ export default function ToolPage({
         "image-crop",
 
         "image-resize",
+
+        "edit-image",
 
         "passport-photo",
 
@@ -2321,7 +2354,7 @@ export default function ToolPage({
       return ".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
     }
 
-    if (id === "passport-photo" || id === "image-crop" || id === "image-resize") {
+    if (id === "passport-photo" || id === "image-crop" || id === "image-resize" || id === "edit-image") {
       return ".jpg,.jpeg,.png,.webp,.avif,image/jpeg,image/png,image/webp,image/avif"
     }
 
@@ -2393,7 +2426,7 @@ export default function ToolPage({
       return
     }
 
-    if (["passport-photo", "image-crop", "image-resize"].includes(tool.id) && incoming.length !== 1) {
+    if (["passport-photo", "image-crop", "image-resize", "edit-image"].includes(tool.id) && incoming.length !== 1) {
       setError("Choose exactly one image.")
       return
     }
@@ -2753,6 +2786,56 @@ export default function ToolPage({
       return res.formattedReport
     }
 
+    if (tool.id === "study-guide") {
+      const res = generateStudyGuide(t)
+      setStudyGuideResult(res)
+      return res.formattedReport
+    }
+
+    if (tool.id === "flashcards") {
+      const res = generateFlashcards(t, 10)
+      setFlashcardsResult(res)
+      return res.formattedReport
+    }
+
+    if (tool.id === "quiz") {
+      const res = generateQuiz(t, 6)
+      setQuizResult(res)
+      return res.formattedReport
+    }
+
+    if (tool.id === "mind-map") {
+      const res = generateMindMap(t)
+      setMindMapResult(res)
+      return res.formattedReport
+    }
+
+    if (tool.id === "video-summary") {
+      const res = generateVideoSummary(t)
+      setVideoSummaryResult(res)
+      return res.formattedReport
+    }
+
+    if (tool.id === "pdf-space") {
+      const q = askQuestion.trim() || extra.trim()
+      if (!q) throw new Error("Ask a question about your files or notes.")
+      const sources = [
+        { label: files[0]?.name || "Pasted text", text: t },
+      ]
+      const res = answerFromSources(sources, q)
+      setSpaceAnswerResult(res)
+      return res.formattedReport
+    }
+
+    if (tool.id === "student-space") {
+      const sources = [
+        { label: files[0]?.name || "Study material", text: t },
+      ]
+      const res = buildStudentSpace(sources)
+      setStudentSpaceResult(res)
+      return res.formattedReport
+    }
+
     return t
   }
 
@@ -2761,7 +2844,7 @@ export default function ToolPage({
   async function submit(e: FormEvent) {
     e.preventDefault()
 
-    if (["passport-photo", "image-crop", "image-resize"].includes(tool.id) || isProcessing || jobControllerRef.current) return
+    if (["passport-photo", "image-crop", "image-resize", "edit-image"].includes(tool.id) || isProcessing || jobControllerRef.current) return
 
     const generation = ++jobGenerationRef.current
     const isCurrentJob = () => jobGenerationRef.current === generation
@@ -2776,6 +2859,13 @@ export default function ToolPage({
 
     setQr("")
     setShowQRPrint(false)
+    setStudyGuideResult(null)
+    setFlashcardsResult(null)
+    setQuizResult(null)
+    setMindMapResult(null)
+    setVideoSummaryResult(null)
+    setSpaceAnswerResult(null)
+    setStudentSpaceResult(null)
 
     setStatus("processing")
 
@@ -3166,15 +3256,27 @@ export default function ToolPage({
           }
         }
 
-        const pageNum = optionA === "first" ? 1 : undefined
+        const parsedPage = Number(optionA)
+
+        const pageNumber =
+          Number.isFinite(parsedPage) && parsedPage >= 1
+            ? Math.floor(parsedPage)
+            : undefined
+
+        const position =
+          optionB === "bottom-left" || optionB === "top-right"
+            ? optionB
+            : "bottom-right"
 
         setResult(
           await signPDF(files[0], {
-            signerName: extra || "Signed",
+            signerName: extra.trim(),
 
             signatureImageBytes,
 
-            pageNumber: pageNum,
+            pageNumber,
+
+            position,
           }),
         )
       } else if (tool.id === "password") {
@@ -4571,7 +4673,7 @@ export default function ToolPage({
       })()}
 
       {/* --- WORKSPACE SPECIAL VIEWS --- */}
-      {["passport-photo", "image-crop", "image-resize"].includes(tool.id) && files[0] ? (
+      {["passport-photo", "image-crop", "image-resize", "edit-image"].includes(tool.id) && files[0] ? (
         <div className="mt-6">
           <div className="mb-4 flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0">
@@ -4595,6 +4697,8 @@ export default function ToolPage({
           </div>
           {tool.id === "passport-photo" ? (
             <PassportPhotoStudio file={files[0]} onComplete={onComplete} />
+          ) : tool.id === "edit-image" ? (
+            <ImageEnhanceStudio file={files[0]} onComplete={onComplete} />
           ) : (
             <ImageEditorStudio
               file={files[0]}
@@ -4605,6 +4709,37 @@ export default function ToolPage({
         </div>
       ) : tool.id === "humanizer" ? (
         <HumanizerStudio toolId={tool.id} onComplete={onComplete} />
+      ) : tool.id === "export-pdf" ? (
+        <div className="panel" style={{ padding: "28px", maxWidth: "920px" }}>
+          <h2 style={{ marginBottom: "8px" }}>Export your PDF</h2>
+          <p style={{ color: "var(--muted)", fontSize: "13px", marginBottom: "20px" }}>
+            Choose the format you need. Each option opens the right tool with your file.
+          </p>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "12px" }}>
+            {[
+              { id: "pdf-to-word", label: "PDF to Word", desc: "Editable DOCX document", badge: "DOCX" },
+              { id: "pdf-to-ppt", label: "PDF to PowerPoint", desc: "Editable slides", badge: "PPTX" },
+              { id: "pdf-to-excel", label: "PDF to Excel", desc: "Extract tables to spreadsheet", badge: "XLSX" },
+              { id: "pdf-to-jpg", label: "PDF to JPG", desc: "Export pages as images", badge: "JPG" },
+              { id: "convert", label: "More conversions", desc: "Other formats and tools", badge: "MORE" },
+            ].map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className="tool-card"
+                style={{ textAlign: "left", cursor: "pointer", minHeight: "unset" }}
+                onClick={() => navigate?.(item.id)}
+              >
+                <div className="tool-card-top">
+                  <span className="tool-badge-box color-teal"><FileOutput size={18} /></span>
+                  <span className="badge-live">{item.badge}</span>
+                </div>
+                <h3>{item.label}</h3>
+                <p>{item.desc}</p>
+              </button>
+            ))}
+          </div>
+        </div>
       ) : tool.id === "meetings" ? (
         <div
           className="tool-layout"
@@ -7959,14 +8094,20 @@ export default function ToolPage({
                   </div>
                 )}
 
-                {/* Tool #29: Ask Document AI Options */}
-                {tool.id === "ask" && (
+                {/* Tool #29: Ask Document AI / PDF Space options */}
+                {(tool.id === "ask" || tool.id === "pdf-space") && (
                   <div style={{ marginBottom: "12px" }}>
                     <label>
-                      Question to Ask Document
+                      {tool.id === "pdf-space"
+                        ? "Ask your PDF Space"
+                        : "Question to Ask Document"}
                       <input
                         required
-                        placeholder="e.g. What is the project deadline and key deliverables?"
+                        placeholder={
+                          tool.id === "pdf-space"
+                            ? "e.g. What are the key points across these files?"
+                            : "e.g. What is the project deadline and key deliverables?"
+                        }
                         value={askQuestion || extra}
                         onChange={(e) => {
                           setAskQuestion(e.target.value)
@@ -7975,6 +8116,11 @@ export default function ToolPage({
                         }}
                       />
                     </label>
+                    {tool.id === "pdf-space" && (
+                      <p style={{ fontSize: "11px", color: "var(--muted)", marginTop: "6px" }}>
+                        Add text or upload files above. Answers stay on this device.
+                      </p>
+                    )}
                     <div
                       style={{
                         display: "flex",
@@ -9596,13 +9742,24 @@ export default function ToolPage({
                         />
                       </label>
                       <label>
-                        Stamp Placement Page
-                        <select
-                          value={optionA || "last"}
+                        Signature Page
+                        <input
+                          type="number"
+                          min={1}
+                          value={optionA}
                           onChange={(e) => setOptionA(e.target.value)}
+                          placeholder="Last page"
+                        />
+                      </label>
+                      <label>
+                        Signature Position
+                        <select
+                          value={optionB || "bottom-right"}
+                          onChange={(e) => setOptionB(e.target.value)}
                         >
-                          <option value="last">Last Page (Standard)</option>
-                          <option value="first">First Page (Cover)</option>
+                          <option value="bottom-right">Bottom right</option>
+                          <option value="bottom-left">Bottom left</option>
+                          <option value="top-right">Top right</option>
                         </select>
                       </label>
                     </div>
@@ -11522,7 +11679,7 @@ export default function ToolPage({
               </div>
             )}
 
-            {!["passport-photo", "image-crop", "image-resize"].includes(tool.id) &&
+            {!["passport-photo", "image-crop", "image-resize", "edit-image"].includes(tool.id) &&
               !(tool.id === "qr" && kind === "Image / Photo Showcase") && (
                 <>
                 <button
@@ -12442,6 +12599,68 @@ export default function ToolPage({
                       `${aiOutlineResult.outline.length} sections`,
                       `~${aiOutlineResult.targetWords.toLocaleString("en-US")} words`,
                       `${aiOutlineResult.keywords.length} keywords`,
+                    ]}
+                  />
+                )}
+
+                {tool.id === "study-guide" && studyGuideResult && (
+                  <AiInsightCard
+                    label="Study guide"
+                    metric={`${studyGuideResult.keyConcepts.length} key concepts`}
+                    chips={[
+                      `${studyGuideResult.sections.length} sections`,
+                      `${studyGuideResult.takeaways.length} takeaways`,
+                    ]}
+                  />
+                )}
+
+                {tool.id === "flashcards" && flashcardsResult && (
+                  <AiInsightCard
+                    label="Flashcards"
+                    metric={`${flashcardsResult.cards.length} cards`}
+                    chips={["Review front and back", "Generated locally"]}
+                  />
+                )}
+
+                {tool.id === "quiz" && quizResult && (
+                  <AiInsightCard
+                    label="Quiz"
+                    metric={`${quizResult.questions.length} questions`}
+                    chips={["Practice mode", "Answers included"]}
+                  />
+                )}
+
+                {tool.id === "mind-map" && mindMapResult && (
+                  <AiInsightCard
+                    label="Mind map"
+                    metric={`${mindMapResult.root.children.length} branches`}
+                    chips={["Concept map", "Generated from your text"]}
+                  />
+                )}
+
+                {tool.id === "video-summary" && videoSummaryResult && (
+                  <AiInsightCard
+                    label="Video summary"
+                    metric={`${videoSummaryResult.keyMoments.length} key moments`}
+                    chips={["Quick recap", "Paste transcript for best results"]}
+                  />
+                )}
+
+                {tool.id === "pdf-space" && spaceAnswerResult && (
+                  <AiInsightCard
+                    label="Space answer"
+                    metric={`${spaceAnswerResult.citations.length} source${spaceAnswerResult.citations.length === 1 ? "" : "s"}`}
+                    chips={["Grounded in your files", "Local answer"]}
+                  />
+                )}
+
+                {tool.id === "student-space" && studentSpaceResult && (
+                  <AiInsightCard
+                    label="Student Space"
+                    metric={`${studentSpaceResult.flashcards.cards.length} flashcards`}
+                    chips={[
+                      `${studentSpaceResult.quiz.questions.length} quiz questions`,
+                      `${studentSpaceResult.guide.keyConcepts.length} key concepts`,
                     ]}
                   />
                 )}

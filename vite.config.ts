@@ -547,6 +547,7 @@ const DEV_API_ROUTES: Record<string, string> = {
   "/api/visitor": "/api/visitor.ts",
   "/api/adobe-pdf": "/api/adobe-pdf.ts",
   "/api/ilovepdf": "/api/ilovepdf.ts",
+  "/api/cloud-apis/dispatch": "/api/cloud-apis/ping.ts",
   "/api/ocr-space": "/api/ocr-space.ts",
 }
 
@@ -579,6 +580,8 @@ function masterfileproDatabasePlugin(): Plugin {
         const search = new URLSearchParams(rawUrl.slice(pathname.length + 1))
         const parsed: Record<string, string> = Object.fromEntries(search.entries())
         if (pathAction && !parsed.action) parsed.action = pathAction
+        // Mirrors the vercel.json rewrite onto the shared cloud-apis function.
+        if (!parsed.action && pathname === "/api/cloud-apis/dispatch") parsed.action = "dispatch"
         ;(req as any).query = parsed
 
         try {

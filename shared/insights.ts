@@ -91,6 +91,15 @@ export const TOOL_IDS = [
   "tone-checker",
   "subject-lines",
   "blog-outline",
+  "edit-image",
+  "export-pdf",
+  "pdf-space",
+  "student-space",
+  "study-guide",
+  "flashcards",
+  "quiz",
+  "mind-map",
+  "video-summary",
 ] as const
 
 export type ToolId = (typeof TOOL_IDS)[number]

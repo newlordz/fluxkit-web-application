@@ -242,6 +242,8 @@ for (const tool of allTools) {
       assert.match(html, /Backend not connected|Transcribe audio|Upload audio file/i)
     } else if (tool.id === "activity") {
       assert.match(html, /Recent activity|Your latest work/i)
+    } else if (tool.id === "export-pdf") {
+      assert.match(html, /Export your PDF|Choose the format/i)
     } else {
       assert.match(html, /<form class="panel input-panel"|<button class="primary"|dropzone|input/i)
     }

@@ -748,10 +748,11 @@ test("UI Mounting Route 6: #sign-pdf mounts dropzone, signature canvas, ink pale
   assert.match(html, /Signer Name \(Badge \/ Typed\)/)
   assert.match(html, /placeholder="e\.g\. Jamie Davis"/)
 
-  // Stamp placement page selector
-  assert.match(html, /Stamp Placement Page/)
-  assert.match(html, /Last Page \(Standard\)/)
-  assert.match(html, /First Page \(Cover\)/)
+  // Signature page and position selectors
+  assert.match(html, /Signature Page/)
+  assert.match(html, /Signature Position/)
+  assert.match(html, /Bottom right/)
+  assert.match(html, /Top right/)
 
   // Action button
   assert.match(html, /Stamp Signature on PDF/)

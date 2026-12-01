@@ -81,12 +81,81 @@ export async function getILovePdfCredentials(providerKeyId?: string): Promise<{ 
   return { publicKey, secretKey }
 }
 
+export interface CustomApiRow {
+  id: string
+  endpoint: string | null
+  apiKey: string
+  monthlyQuota: number
+  enabled: boolean
+}
+
+/**
+ * Operator-connected rows are looked up by id because several of them may share
+ * the "custom" provider. Only rows the admin actually enabled are dispatchable.
+ */
+export async function getCustomApiRow(id: string): Promise<CustomApiRow | null> {
+  const rows = await query<{
+    id: string
+    endpoint: string | null
+    secret: string | null
+    monthly_quota: number
+    enabled: boolean
+  }>(
+    `select id, endpoint, api_key_secret as secret, monthly_quota, enabled
+       from api_keys
+      where id = $1 and provider = 'custom'
+      limit 1`,
+    [id],
+  )
+  const row = rows[0]
+  if (!row) return null
+  return {
+    id: String(row.id),
+    endpoint: row.endpoint,
+    apiKey: row.secret ?? "",
+    monthlyQuota: Number(row.monthly_quota || 0),
+    enabled: row.enabled === true,
+  }
+}
+
 export type CallOutcome = "success" | "error"
 
 export type ApiCallReservation =
   | { ok: true; usageId: string; providerKeyId: string }
   | { ok: false; reason: "daily_limit"; scope?: "user" | "service" }
   | { ok: false; reason: "quota_exhausted" | "unavailable" }
+
+type ReservationOptions = { since?: Date; dailyLimit?: number; serviceDailyLimit?: number }
+type TransactionSql = Parameters<Parameters<typeof transact>[0]>[0]
+
+/**
+ * Reserve against one explicit pool row. Operator-connected APIs are dispatched
+ * by row id, so provider-level "first enabled row" selection would charge the
+ * wrong key whenever an operator keeps several of them in the same pool.
+ */
+export async function reserveApiCallForKey(
+  keyId: string,
+  tool: string,
+  userId: string,
+  options: ReservationOptions,
+): Promise<ApiCallReservation> {
+  try {
+    return await transact(async (sql) => {
+      await sql(`select pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+        `masterfilepro:api-quota:key:${keyId}`,
+      ])
+      const keys = await sql<{ id: string; monthly_quota: number }>(
+        `select id, monthly_quota from api_keys where id = $1 and enabled`,
+        [keyId],
+      )
+      const key = keys[0]
+      if (!key) return { ok: false, reason: "unavailable" }
+      return reserveForKey(sql, key, tool, userId, options)
+    })
+  } catch {
+    return { ok: false, reason: "unavailable" }
+  }
+}
 
 /**
  * Reserve a provider call before any upload leaves the server. The transaction
@@ -96,7 +165,7 @@ export async function reserveApiCall(
   provider: string,
   tool: string,
   userId: string,
-  options: { since?: Date; dailyLimit?: number; serviceDailyLimit?: number },
+  options: ReservationOptions,
 ): Promise<ApiCallReservation> {
   try {
     return await transact(async (sql) => {
@@ -114,53 +183,62 @@ export async function reserveApiCall(
       )
       const key = keys[0]
       if (!key) return { ok: false, reason: "unavailable" }
-
-      const monthly = await sql<{ used: number }>(
-        `select count(*)::int as used
-           from api_usage
-          where api_key_id = $1 and created_at >= date_trunc('month', now())`,
-        [key.id],
-      )
-      if (key.monthly_quota > 0 && Number(monthly[0]?.used || 0) >= key.monthly_quota) {
-        return { ok: false, reason: "quota_exhausted" }
-      }
-
-      if (options.since && options.dailyLimit) {
-        const daily = await sql<{ used: number }>(
-          `select count(*)::int as used
-             from api_usage
-            where api_key_id = $1 and user_id = $2 and created_at >= $3`,
-          [key.id, userId, options.since],
-        )
-        if (Number(daily[0]?.used || 0) >= options.dailyLimit) {
-          return { ok: false, reason: "daily_limit", scope: "user" }
-        }
-      }
-
-      if (options.since && options.serviceDailyLimit) {
-        const serviceDaily = await sql<{ used: number }>(
-          `select count(*)::int as used
-             from api_usage
-            where api_key_id = $1 and created_at >= $2`,
-          [key.id, options.since],
-        )
-        if (Number(serviceDaily[0]?.used || 0) >= options.serviceDailyLimit) {
-          return { ok: false, reason: "daily_limit", scope: "service" }
-        }
-      }
-
-      const inserted = await sql<{ id: string }>(
-        `insert into api_usage (api_key_id, tool, user_id, status)
-         values ($1, $2, $3, 'error')
-         returning id`,
-        [key.id, tool, userId],
-      )
-      if (!inserted[0]) return { ok: false, reason: "unavailable" }
-      return { ok: true, usageId: String(inserted[0].id), providerKeyId: key.id }
+      return reserveForKey(sql, key, tool, userId, options)
     })
   } catch {
     return { ok: false, reason: "unavailable" }
   }
+}
+
+async function reserveForKey(
+  sql: TransactionSql,
+  key: { id: string; monthly_quota: number },
+  tool: string,
+  userId: string,
+  options: ReservationOptions,
+): Promise<ApiCallReservation> {
+  const monthly = await sql<{ used: number }>(
+    `select count(*)::int as used
+       from api_usage
+      where api_key_id = $1 and created_at >= date_trunc('month', now())`,
+    [key.id],
+  )
+  if (key.monthly_quota > 0 && Number(monthly[0]?.used || 0) >= key.monthly_quota) {
+    return { ok: false, reason: "quota_exhausted" }
+  }
+
+  if (options.since && options.dailyLimit) {
+    const daily = await sql<{ used: number }>(
+      `select count(*)::int as used
+         from api_usage
+        where api_key_id = $1 and user_id = $2 and created_at >= $3`,
+      [key.id, userId, options.since],
+    )
+    if (Number(daily[0]?.used || 0) >= options.dailyLimit) {
+      return { ok: false, reason: "daily_limit", scope: "user" }
+    }
+  }
+
+  if (options.since && options.serviceDailyLimit) {
+    const serviceDaily = await sql<{ used: number }>(
+      `select count(*)::int as used
+         from api_usage
+        where api_key_id = $1 and created_at >= $2`,
+      [key.id, options.since],
+    )
+    if (Number(serviceDaily[0]?.used || 0) >= options.serviceDailyLimit) {
+      return { ok: false, reason: "daily_limit", scope: "service" }
+    }
+  }
+
+  const inserted = await sql<{ id: string }>(
+    `insert into api_usage (api_key_id, tool, user_id, status)
+     values ($1, $2, $3, 'error')
+     returning id`,
+    [key.id, tool, userId],
+  )
+  if (!inserted[0]) return { ok: false, reason: "unavailable" }
+  return { ok: true, usageId: String(inserted[0].id), providerKeyId: key.id }
 }
 
 export async function completeApiCall(usageId: string, status: CallOutcome): Promise<void> {

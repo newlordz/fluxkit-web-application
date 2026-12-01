@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from "react"
+import { createPortal } from "react-dom"
 import {
   ShieldAlert,
   SlidersHorizontal,
@@ -49,8 +50,11 @@ import {
   getCloudApis,
   saveCloudApis,
   moveApiPriority,
+  setApiPriorityPosition,
   testApiHealth,
   syncCloudApisWithServer,
+  isDispatchableEndpoint,
+  getCustomAdapterId,
   type CloudApiConfig,
   type ApiHealthResult,
 } from "./apiPoolService"
@@ -172,6 +176,43 @@ export function resolveInitialAdminTab(initialTab?: AdminTab): AdminTab {
 
   return "tiers"
 }
+
+const API_CATEGORY_LABELS: Record<string, string> = {
+  "pdf-compression": "PDF optimization",
+  "pdf-tools": "PDF tools",
+  "ocr-text": "OCR & extraction",
+  "image-tools": "Image compression",
+  "audio-speech": "Audio transcription",
+  "ai-text": "AI & translation",
+}
+
+// Free tiers worth offering as templates even when they are not in the pool yet.
+const EXTRA_API_TEMPLATES = [
+  {
+    name: "CloudConvert",
+    provider: "custom" as const,
+    category: "pdf-compression" as const,
+    quota: 750,
+    endpoint: "https://api.cloudconvert.com/v2",
+    dashboardUrl: "https://cloudconvert.com/dashboard/api/v2/keys",
+  },
+  {
+    name: "PDF.co",
+    provider: "custom" as const,
+    category: "pdf-compression" as const,
+    quota: 300,
+    endpoint: "https://api.pdf.co/v1",
+    dashboardUrl: "https://app.pdf.co/api-keys",
+  },
+  {
+    name: "ConvertAPI",
+    provider: "custom" as const,
+    category: "pdf-compression" as const,
+    quota: 250,
+    endpoint: "https://v2.convertapi.com",
+    dashboardUrl: "https://www.convertapi.com/a/auth",
+  },
+]
 
 export interface AdminPanelProps {
   currentUser: UserAccount | null
@@ -375,6 +416,9 @@ export default function AdminPanel({
   )
   const [editingApiId, setEditingApiId] = useState<string | null>(null)
   const apiImportFileRef = useRef<HTMLInputElement>(null)
+  // A text-selection drag that starts inside the modal and ends on the backdrop
+  // should not count as "clicked outside"; only a press that began on the backdrop closes.
+  const apiModalBackdropPressRef = useRef(false)
   const [editApiKeyInput, setEditApiKeyInput] = useState("")
   const [editApiSecretInput, setEditApiSecretInput] = useState("")
   const [editApiQuotaInput, setEditApiQuotaInput] = useState<number>(500)
@@ -387,6 +431,26 @@ export default function AdminPanel({
   const [newApiCategory, setNewApiCategory] =
     useState<"pdf-compression" | "ocr-text">("pdf-compression")
   const [apiCategoryFilter, setApiCategoryFilter] = useState<string>("all")
+  const [apiVaultQuery, setApiVaultQuery] = useState("")
+
+  const apiTemplateOptions = [
+    ...cloudApis
+      .filter((api) => api.provider !== "custom" && api.provider !== "local")
+      .map((api) => ({
+        name: api.name,
+        category: api.category,
+        quota: api.monthlyQuota,
+        endpoint: api.endpoint || "",
+        provider: api.provider as string | undefined,
+        dashboardUrl: api.dashboardUrl,
+      })),
+    ...EXTRA_API_TEMPLATES.filter(
+      (template) => !cloudApis.some((api) => api.name === template.name),
+    ),
+  ]
+  const selectedApiTemplate = apiTemplateOptions.find(
+    (template) => template.name === newApiName,
+  )
 
   useEffect(() => {
     syncGatewaysWithServer().then((gws) => {
@@ -413,37 +477,22 @@ export default function AdminPanel({
     apiId: string,
     targetPriority: number,
     category?: string,
+    scope: "all" | "enabled" = "all",
   ) => {
-    const all = getCloudApis()
-    const targetApi = all.find((a) => a.id === apiId)
-    if (!targetApi) return
-    const cat = category || targetApi.category
-    const catList = all
-      .filter((a) => a.category === cat)
-      .sort((a, b) => a.priority - b.priority)
-
-    const currentIndex = catList.findIndex((a) => a.id === apiId)
-    if (currentIndex === -1) return
-    const targetIndex = Math.max(
-      0,
-      Math.min(catList.length - 1, targetPriority - 1),
+    const api = cloudApis.find((a) => a.id === apiId)
+    const result = await setApiPriorityPosition(
+      apiId,
+      targetPriority,
+      category,
+      scope,
     )
-    if (currentIndex === targetIndex) return
-
-    // Move item in category list
-    const [moved] = catList.splice(currentIndex, 1)
-    catList.splice(targetIndex, 0, moved)
-
-    // Reassign sequential priorities within category
-    catList.forEach((item, idx) => {
-      item.priority = idx + 1
-      const orig = all.find((a) => a.id === item.id)
-      if (orig) orig.priority = idx + 1
-    })
-
-    setCloudApis([...all])
-    await saveCloudApis(all)
-    showToast(`Set ${targetApi.name} to Priority #${targetPriority}`)
+    setCloudApis(result.apis)
+    showToast(
+      `Set ${api?.name || "provider"} to Priority #${targetPriority}` +
+        (result.syncedToServer
+          ? ""
+          : " — saved on this device only; server sync failed"),
+    )
   }
 
   // Database-Backed Admin Settings State
@@ -6492,251 +6541,63 @@ export default function AdminPanel({
             </div>
           </div>
 
-          {/* Cross-Device Sync Guidance Notice */}
-          <div
-            style={{
-              background: "rgba(0, 201, 183, 0.06)",
-              border: "1px solid rgba(0, 201, 183, 0.22)",
-              borderRadius: "10px",
-              padding: "12px 16px",
-              marginBottom: "20px",
-              display: "flex",
-              alignItems: "flex-start",
-              gap: "12px",
-              fontSize: "12.5px",
-              lineHeight: "1.5",
-              color: "var(--text)",
-            }}
-          >
-            <Database
-              size={18}
-              style={{ color: "#00C9B7", flexShrink: 0, marginTop: "2px" }}
-            />
-            <div>
-              <div
-                style={{
-                  fontWeight: 600,
-                  color: "#00C9B7",
-                  marginBottom: "3px",
-                }}
-              >
-                Cross-Device Key Sync & Production Hosting Guide
-              </div>
-              <div style={{ color: "var(--muted)", fontSize: "12px" }}>
-                • <strong>Server Database:</strong> Keys saved in this panel are
-                backed by your server database (
-                <code style={{ color: "#ba9aee" }}>/api/db/apis</code>) and
-                automatically synchronize when you log in as Admin on another
-                laptop.
-                <br />•{" "}
-                <strong>Hosting Dashboard (Permanent Zero-Maintenance):</strong>{" "}
-                On serverless hosts (Vercel, Netlify), you can set your keys in
-                your project's <strong>Environment Variables</strong> (e.g.{" "}
-                <code style={{ color: "#ba9aee" }}>ADOBE_CLIENT_ID</code>,{" "}
-                <code style={{ color: "#ba9aee" }}>GROQ_API_KEY</code>,{" "}
-                <code style={{ color: "#ba9aee" }}>OCRSPACE_API_KEY</code>
-                ). They are immediately active across all devices. Never use a{" "}
-                <code style={{ color: "#ba9aee" }}>VITE_</code> prefix for a
-                secret: Vite ships every <code style={{ color: "#ba9aee" }}>VITE_
-                </code> variable it finds to the browser, and only the server
-                needs these keys.
-                <br />• <strong>Instant Transfer:</strong> Click{" "}
-                <strong>Export Keys (JSON)</strong> on one laptop and{" "}
-                <strong>Import Keys</strong> on another to instantly clone your
-                configuration.
-              </div>
-            </div>
-          </div>
-
           {/* Add Custom API Pop-up Modal */}
-          {isAddingCustomApi && (
-            <div
-              style={{
-                position: "fixed",
-                inset: 0,
-                zIndex: 99999,
-                display: "grid",
-                placeItems: "center",
-                padding: "20px",
-                background: "rgba(0, 0, 0, 0.75)",
-                backdropFilter: "blur(8px)",
-              }}
-              onClick={(e) => {
-                if (e.target === e.currentTarget) setIsAddingCustomApi(false)
-              }}
-            >
+          {isAddingCustomApi &&
+            createPortal(
               <div
-                style={{
-                  background: "var(--surface)",
-                  border: "1px solid rgba(0, 201, 183, 0.45)",
-                  borderRadius: "14px",
-                  maxWidth: "660px",
-                  width: "100%",
-                  maxHeight: "90vh",
-                  display: "flex",
-                  flexDirection: "column",
-                  boxShadow:
-                    "0 24px 70px rgba(0, 0, 0, 0.75), 0 0 40px rgba(0, 201, 183, 0.2)",
-                  position: "relative",
-                  overflow: "hidden",
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="custom-api-modal-title"
+                className="api-modal-overlay"
+                onPointerDown={(e) => {
+                  apiModalBackdropPressRef.current = e.target === e.currentTarget
+                }}
+                onClick={(e) => {
+                  if (
+                    e.target === e.currentTarget &&
+                    apiModalBackdropPressRef.current
+                  ) {
+                    setIsAddingCustomApi(false)
+                  }
+                  apiModalBackdropPressRef.current = false
                 }}
               >
-                {/* Header (Pinned) */}
-                <div
-                  style={{
-                    padding: "16px 20px 12px",
-                    borderBottom: "1px solid var(--border)",
-                    flexShrink: 0,
-                  }}
-                >
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: "8px",
-                    }}
-                  >
-                    <div
-                      style={{
-                        width: "30px",
-                        height: "30px",
-                        borderRadius: "8px",
-                        background: "rgba(0, 201, 183, 0.15)",
-                        display: "grid",
-                        placeItems: "center",
-                        color: "#00C9B7",
-                      }}
-                    >
+              <div className="api-modal-card">
+                <div className="api-modal-head">
+                  <div className="api-modal-title">
+                    <span className="api-modal-icon" aria-hidden="true">
                       <Plus size={17} />
-                    </div>
+                    </span>
                     <div>
-                      <h3
-                        style={{ margin: 0, fontSize: "16px", fontWeight: 700 }}
-                      >
-                        Connect a Free API
-                      </h3>
-                      <span style={{ fontSize: "11px", color: "var(--muted)" }}>
-                        From{" "}
-                        <a
-                          href="https://free-apis.github.io/#/browse"
-                          target="_blank"
-                          rel="noreferrer"
-                          style={{
-                            color: "#00C9B7",
-                            textDecoration: "underline",
-                          }}
-                        >
-                          Free-APIs Catalog
-                        </a>{" "}
-                        or your custom endpoint
+                      <h3 id="custom-api-modal-title">Connect a free API</h3>
+                      <span className="api-modal-sub">
+                        Start from an existing provider template or wire up
+                        your own endpoint.
                       </span>
                     </div>
                   </div>
-
                   <button
                     type="button"
+                    className="api-modal-close"
                     onClick={() => setIsAddingCustomApi(false)}
-                    style={{
-                      background: "rgba(255,255,255,0.06)",
-                      border: "1px solid var(--border)",
-                      color: "var(--muted)",
-                      cursor: "pointer",
-                      width: "28px",
-                      height: "28px",
-                      borderRadius: "6px",
-                      display: "grid",
-                      placeItems: "center",
-                    }}
+                    aria-label="Close"
                   >
-                    <XCircle size={16} />
+                    <XCircle size={16} aria-hidden="true" />
                   </button>
                 </div>
 
-                {/* Quick-fill Presets */}
-                <div style={{ marginBottom: "12px" }}>
-                  <span
-                    style={{
-                      fontSize: "10px",
-                      fontWeight: 600,
-                      color: "var(--muted)",
-                      textTransform: "uppercase",
-                      display: "block",
-                      marginBottom: "6px",
-                    }}
-                  >
-                    Quick Auto-Fill Presets:
-                  </span>
-                  <div
-                    style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}
-                  >
-                    {[
-                      {
-                        name: "CloudConvert",
-                        cat: "pdf-compression",
-                        quota: 750,
-                        url: "https://api.cloudconvert.com/v2",
-                      },
-                      {
-                        name: "PDF.co",
-                        cat: "pdf-compression",
-                        quota: 300,
-                        url: "https://api.pdf.co/v1",
-                      },
-                      {
-                        name: "ConvertAPI",
-                        cat: "pdf-compression",
-                        quota: 250,
-                        url: "https://v2.convertapi.com",
-                      },
-                      {
-                        name: "TinyPNG",
-                        cat: "image-tools",
-                        quota: 500,
-                        url: "https://api.tinify.com/shrink",
-                      },
-                      {
-                        name: "Groq Whisper",
-                        cat: "audio-speech",
-                        quota: 14400,
-                        url: "https://api.groq.com/openai/v1/audio/transcriptions",
-                      },
-                    ].map((preset) => (
-                      <button
-                        key={preset.name}
-                        type="button"
-                        onClick={() => {
-                          setNewApiName(preset.name)
-                          setNewApiCategory(preset.cat as any)
-                          setNewApiQuota(preset.quota)
-                          setNewApiEndpoint(preset.url)
-                        }}
-                        style={{
-                          fontSize: "11px",
-                          padding: "3px 9px",
-                          borderRadius: "12px",
-                          background:
-                            newApiName === preset.name
-                              ? "rgba(0,201,183,0.2)"
-                              : "rgba(255,255,255,0.06)",
-                          border:
-                            newApiName === preset.name
-                              ? "1px solid #00C9B7"
-                              : "1px solid var(--border)",
-                          color:
-                            newApiName === preset.name
-                              ? "#00C9B7"
-                              : "var(--text)",
-                          cursor: "pointer",
-                          fontWeight: 500,
-                        }}
-                      >
-                        + {preset.name}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
                 <form
+                  autoComplete="off"
+                  onKeyDown={(e) => {
+                    // Enter inside a field must not submit (and close) the dialog;
+                    // the password manager's autofill otherwise closes it mid-edit.
+                    if (
+                      e.key === "Enter" &&
+                      (e.target as HTMLElement).tagName === "INPUT"
+                    ) {
+                      e.preventDefault()
+                    }
+                  }}
                   onSubmit={async (e) => {
                     e.preventDefault()
                     if (!newApiName.trim()) {
@@ -6744,10 +6605,23 @@ export default function AdminPanel({
                       return
                     }
                     const newId = `custom-${Date.now()}`
-                    const existingCat = cloudApis.filter(
-                      (a) => a.category === newApiCategory,
+                    const existingCat = [...cloudApis]
+                      .filter((a) => a.category === newApiCategory)
+                      .sort((a, b) => a.priority - b.priority)
+                    // A paid provider is only useful when it runs before the local
+                    // engine, which has no quota and would otherwise absorb every
+                    // job; the local row keeps its place right after it.
+                    const localRow = existingCat.find(
+                      (a) => a.provider === "local",
                     )
-                    const newPriority = existingCat.length + 1
+                    const newPriority = localRow
+                      ? localRow.priority
+                      : existingCat.length + 1
+                    const shifted = cloudApis.map((a) =>
+                      a.category === newApiCategory && a.priority >= newPriority
+                        ? { ...a, priority: a.priority + 1 }
+                        : a,
+                    )
 
                     const newApi: CloudApiConfig = {
                       id: newId,
@@ -6767,7 +6641,7 @@ export default function AdminPanel({
                       isFreeTier: true,
                     }
 
-                    const updated = [...cloudApis, newApi]
+                    const updated = [...shifted, newApi]
                     setCloudApis(updated)
                     await saveCloudApis(updated)
                     setIsAddingCustomApi(false)
@@ -6776,25 +6650,88 @@ export default function AdminPanel({
                     setNewApiKey("")
                     setNewApiSecret("")
                     showToast(
-                      `Connected "${newApi.name}" at Priority #${newPriority}!`,
+                      isDispatchableEndpoint(newApi.endpoint)
+                        ? `Connected "${newApi.name}" at Priority #${newPriority} — PDF compression can dispatch to it now. Move it up the rail to use it before Adobe or iLovePDF.`
+                        : `Connected "${newApi.name}" at Priority #${newPriority}. No request adapter for this endpoint yet, so tools keep using the built-in engines.`,
                     )
                   }}
-                  style={{
-                    padding: "16px 20px",
-                    overflowY: "auto",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: "12px",
-                    flex: 1,
-                  }}
+                  className="api-modal-body"
                 >
-                  <div
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-                      gap: "10px",
-                    }}
-                  >
+                  <div className="api-modal-section">
+                    <div className="api-modal-section-head">
+                      <span>Start from an existing API</span>
+                      <span className="api-modal-count">
+                        Tap to auto-fill the form
+                      </span>
+                    </div>
+                    <div className="api-template-grid">
+                      {apiTemplateOptions.map((template) => {
+                        const selected = newApiName === template.name
+                        return (
+                          <button
+                            key={template.name}
+                            type="button"
+                            className={`api-template${
+                              selected ? " is-selected" : ""
+                            }`}
+                            onClick={() => {
+                              setNewApiName(template.name)
+                              setNewApiCategory(template.category as any)
+                              setNewApiQuota(template.quota)
+                              setNewApiEndpoint(template.endpoint)
+                            }}
+                          >
+                            <span className="api-template-row">
+                              <span className="api-template-name">
+                                {template.name}
+                              </span>
+                              {selected && (
+                                <Check size={12} aria-hidden="true" />
+                              )}
+                            </span>
+                            <span className="api-template-meta">
+                              {API_CATEGORY_LABELS[template.category] ||
+                                "Custom"}{" "}
+                              · {template.quota.toLocaleString()} calls/mo
+                              {template.provider === "custom"
+                                ? isDispatchableEndpoint(template.endpoint)
+                                  ? " · live dispatch"
+                                  : " · not wired"
+                                : null}
+                            </span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                    {selectedApiTemplate?.dashboardUrl && (
+                      <a
+                        className="api-template-keylink"
+                        href={selectedApiTemplate.dashboardUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        Get a free {selectedApiTemplate.name} key{" "}
+                        <ExternalLink size={11} aria-hidden="true" />
+                      </a>
+                    )}
+                    {selectedApiTemplate &&
+                      selectedApiTemplate.provider === "custom" && (
+                        <span className="api-template-dispatch">
+                          {isDispatchableEndpoint(selectedApiTemplate.endpoint)
+                            ? `${selectedApiTemplate.name} has a server-side adapter: once a key is saved, PDF compression can dispatch to it. It enters the rail above the local engine — move it higher to use it before Adobe or iLovePDF.`
+                            : `${selectedApiTemplate.name} has no request adapter yet. Saving it keeps the key in the vault, but tools keep using the built-in engines.`}
+                        </span>
+                      )}
+                  </div>
+
+                  <div className="api-modal-section">
+                    <div className="api-modal-section-head">
+                      <span>API details</span>
+                      <span className="api-modal-count">
+                        Key is optional for open endpoints
+                      </span>
+                    </div>
+                    <div className="api-field-grid">
                     <div>
                       <label
                         style={{
@@ -6810,6 +6747,8 @@ export default function AdminPanel({
                         aria-label="API Provider Name"
                         type="text"
                         required
+                        autoComplete="off"
+                        spellCheck={false}
                         placeholder="e.g. CloudConvert, PDF.co"
                         value={newApiName}
                         onChange={(e) => setNewApiName(e.target.value)}
@@ -6884,6 +6823,8 @@ export default function AdminPanel({
                       <input
                         aria-label="Endpoint URL / Base URL"
                         type="text"
+                        autoComplete="off"
+                        spellCheck={false}
                         placeholder="https://api.service.com/v1"
                         value={newApiEndpoint}
                         onChange={(e) => setNewApiEndpoint(e.target.value)}
@@ -6942,6 +6883,12 @@ export default function AdminPanel({
                       <input
                         aria-label="API Key / Client ID / Public Key"
                         type="text"
+                        name="mfp-provider-api-key"
+                        autoComplete="off"
+                        spellCheck={false}
+                        autoCapitalize="off"
+                        data-1p-ignore="true"
+                        data-lpignore="true"
                         placeholder="Paste your free API key here"
                         value={newApiKey}
                         onChange={(e) => setNewApiKey(e.target.value)}
@@ -6971,6 +6918,12 @@ export default function AdminPanel({
                       <input
                         aria-label="Secret Key / Client Secret (Optional)"
                         type="password"
+                        name="mfp-provider-api-secret"
+                        autoComplete="new-password"
+                        spellCheck={false}
+                        autoCapitalize="off"
+                        data-1p-ignore="true"
+                        data-lpignore="true"
                         placeholder="Optional secret or token"
                         value={newApiSecret}
                         onChange={(e) => setNewApiSecret(e.target.value)}
@@ -6987,112 +6940,55 @@ export default function AdminPanel({
                     </div>
                   </div>
 
-                  {/* Pinned Sticky Footer Actions */}
-                  <div
-                    style={{
-                      display: "flex",
-                      justifyContent: "flex-end",
-                      gap: "10px",
-                      marginTop: "auto",
-                      borderTop: "1px solid var(--border)",
-                      paddingTop: "12px",
-                      flexShrink: 0,
-                    }}
-                  >
+                  </div>
+
+                  <div className="api-modal-footer">
                     <button
                       type="button"
+                      className="api-modal-btn"
                       onClick={() => setIsAddingCustomApi(false)}
-                      style={{
-                        padding: "7px 16px",
-                        borderRadius: "6px",
-                        background: "transparent",
-                        border: "1px solid var(--border)",
-                        color: "var(--text)",
-                        cursor: "pointer",
-                        fontWeight: 500,
-                        fontSize: "12px",
-                      }}
                     >
                       Cancel
                     </button>
                     <button
                       type="submit"
-                      className="primary"
-                      style={{
-                        padding: "7px 18px",
-                        borderRadius: "6px",
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: "6px",
-                        cursor: "pointer",
-                        fontWeight: 600,
-                        fontSize: "12px",
-                      }}
+                      className="primary api-modal-btn"
                     >
-                      <Check size={14} /> Add to Priority Pool
+                      <Check size={14} aria-hidden="true" /> Add to priority
+                      pool
                     </button>
                   </div>
                 </form>
               </div>
-            </div>
-          )}
+              </div>,
+              document.body,
+            )}
 
-          {/* Compact Interactive Failover Execution Pipeline */}
-          <div
-            style={{
-              background: "var(--surface)",
-              border: "1px solid var(--border)",
-              borderRadius: "10px",
-              padding: "12px 16px",
-              display: "flex",
-              flexDirection: "column",
-              gap: "8px",
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: "8px",
-              }}
-            >
-              <div
-                style={{ display: "flex", alignItems: "center", gap: "6px" }}
-              >
-                <Layers size={15} color="#00C9B7" />
-                <strong style={{ fontSize: "13px" }}>
-                  Failover Execution Order
-                </strong>
-                <span style={{ fontSize: "11px", color: "var(--muted)" }}>
-                  (Click dropdown or ◀ ▶ to change priorities)
+          {/* Failover execution rail */}
+          <div className="failover-card">
+            <div className="failover-head">
+              <div className="failover-title">
+                <span className="failover-title-icon">
+                  <Layers size={15} aria-hidden="true" />
                 </span>
+                <div>
+                  <strong>Failover Execution Order</strong>
+                  <span className="failover-hint">
+                    Requests try each provider top-down, switching automatically
+                    when one runs out.
+                  </span>
+                </div>
               </div>
-              <span
-                style={{
-                  fontSize: "11px",
-                  color: "#10b981",
-                  fontWeight: 600,
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "4px",
-                }}
-              >
-                <Activity size={12} /> Auto-Failover Active
+              <span className="failover-live">
+                <span className="failover-live-dot" aria-hidden="true" />
+                Auto-failover active
               </span>
             </div>
 
-            {/* Single horizontal compact row */}
             <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "8px",
-                overflowX: "auto",
-                padding: "4px 2px",
-                scrollbarWidth: "thin",
-              }}
+              className="failover-rail"
+              role="list"
+              aria-label="Failover execution order"
             >
               {cloudApis
                 .filter((a) => a.category === "pdf-compression" && a.enabled)
@@ -7102,165 +6998,160 @@ export default function AdminPanel({
                   const isExhausted =
                     api.status === "exhausted" ||
                     (api.monthlyQuota && api.usedThisMonth >= api.monthlyQuota)
+                  const isLocal = api.provider === "local"
+                  const quota = api.monthlyQuota || 0
+                  const used = Math.min(api.usedThisMonth, quota)
+                  const remaining = Math.max(0, quota - used)
+                  const usedPercent =
+                    quota > 0 ? Math.min(100, Math.round((used / quota) * 100)) : 0
 
                   return (
                     <React.Fragment key={api.id}>
                       <div
-                        className={`api-pipeline-node ${
+                        role="listitem"
+                        className={`api-pipeline-node failover-step ${
                           isPrimary ? "is-primary" : ""
                         }`}
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: "8px",
-                          padding: "6px 12px",
-                          borderRadius: "8px",
-                          background: isPrimary
-                            ? "linear-gradient(135deg, rgba(0,201,183,0.18) 0%, rgba(59,130,246,0.12) 100%)"
-                            : "var(--bg)",
-                          border: isPrimary
-                            ? "1.5px solid #00C9B7"
-                            : "1px solid var(--border)",
-                          whiteSpace: "nowrap",
-                          flexShrink: 0,
-                        }}
+                        style={{ animationDelay: `${idx * 70}ms` }}
                       >
-                        {/* Interactive Priority Selector Dropdown */}
-                        <select
-                          className="api-priority-select"
-                          value={api.priority}
-                          onChange={(e) =>
-                            handleSetExactPriority(
-                              api.id,
-                              Number(e.target.value),
-                              "pdf-compression",
-                            )
-                          }
-                          title="Click to set priority"
-                          style={{
-                            fontSize: "11px",
-                            fontWeight: 700,
-                            padding: "4px 8px",
-                            borderRadius: "6px",
-                            background: isPrimary
-                              ? "#00C9B7"
-                              : "var(--surface)",
-                            color: isPrimary ? "#ffffff" : "var(--text)",
-                            border: isPrimary
-                              ? "1px solid #00C9B7"
-                              : "1px solid var(--border)",
-                            cursor: "pointer",
-                          }}
-                        >
-                          {arr.map((_, i) => (
-                            <option
-                              key={i + 1}
-                              value={i + 1}
-                              style={{
-                                background: "var(--surface)",
-                                color: "var(--text)",
+                        <div className="failover-step-top">
+                          <select
+                            className="api-priority-select failover-priority"
+                            value={api.priority}
+                            onChange={(e) =>
+                              handleSetExactPriority(
+                                api.id,
+                                Number(e.target.value),
+                                "pdf-compression",
+                                "enabled",
+                              )
+                            }
+                            aria-label={`Priority position for ${api.name}`}
+                            title="Set priority position"
+                          >
+                            {arr.map((_, i) => (
+                              <option key={i + 1} value={i + 1}>
+                                Priority #{i + 1}
+                              </option>
+                            ))}
+                          </select>
+
+                          {isPrimary && (
+                            <span className="failover-primary-tag">
+                              <Zap size={11} aria-hidden="true" /> Primary
+                            </span>
+                          )}
+
+                          {api.provider === "custom" &&
+                            getCustomAdapterId(api) && (
+                              <span
+                                className="failover-live-tag"
+                                title="Files are dispatched to this provider by the server"
+                              >
+                                Live
+                              </span>
+                            )}
+
+                          <div className="failover-reorder">
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={async () => {
+                                const result = await moveApiPriority(
+                                  api.id,
+                                  "up",
+                                  "pdf-compression",
+                                  "enabled",
+                                )
+                                setCloudApis(result.apis)
+                                if (!result.syncedToServer) {
+                                  showToast(
+                                    "Priority moved on this device only; server sync failed.",
+                                  )
+                                }
                               }}
+                              aria-label={`Move ${api.name} earlier`}
+                              title="Move earlier (higher priority)"
                             >
-                              Priority #{i + 1}
-                            </option>
-                          ))}
-                        </select>
-
-                        {/* Quick Reorder Arrows */}
-                        <div style={{ display: "inline-flex", gap: "2px" }}>
-                          <button
-                            type="button"
-                            disabled={idx === 0}
-                            onClick={() =>
-                              moveApiPriority(
-                                api.id,
-                                "up",
-                                "pdf-compression",
-                              ).then(setCloudApis)
-                            }
-                            style={{
-                              background: "none",
-                              border: "none",
-                              color: idx === 0 ? "var(--muted)" : "var(--text)",
-                              opacity: idx === 0 ? 0.35 : 1,
-                              cursor: idx === 0 ? "default" : "pointer",
-                              padding: "0 2px",
-                              fontSize: "10px",
-                              lineHeight: 1,
-                            }}
-                            title="Move earlier (higher priority)"
-                          >
-                            ◀
-                          </button>
-                          <button
-                            type="button"
-                            disabled={idx === arr.length - 1}
-                            onClick={() =>
-                              moveApiPriority(
-                                api.id,
-                                "down",
-                                "pdf-compression",
-                              ).then(setCloudApis)
-                            }
-                            style={{
-                              background: "none",
-                              border: "none",
-                              color:
-                                idx === arr.length - 1
-                                  ? "var(--muted)"
-                                  : "var(--text)",
-                              opacity: idx === arr.length - 1 ? 0.35 : 1,
-                              cursor:
-                                idx === arr.length - 1 ? "default" : "pointer",
-                              padding: "0 2px",
-                              fontSize: "10px",
-                              lineHeight: 1,
-                            }}
-                            title="Move later (lower priority)"
-                          >
-                            ▶
-                          </button>
+                              <ChevronLeft size={13} aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === arr.length - 1}
+                              onClick={async () => {
+                                const result = await moveApiPriority(
+                                  api.id,
+                                  "down",
+                                  "pdf-compression",
+                                  "enabled",
+                                )
+                                setCloudApis(result.apis)
+                                if (!result.syncedToServer) {
+                                  showToast(
+                                    "Priority moved on this device only; server sync failed.",
+                                  )
+                                }
+                              }}
+                              aria-label={`Move ${api.name} later`}
+                              title="Move later (lower priority)"
+                            >
+                              <ChevronRight size={13} aria-hidden="true" />
+                            </button>
+                          </div>
                         </div>
 
-                        {/* Name & remaining free calls */}
-                        <div
-                          style={{
-                            display: "flex",
-                            flexDirection: "column",
-                            lineHeight: 1.2,
-                          }}
-                        >
-                          <span style={{ fontSize: "12px", fontWeight: 600 }}>
-                            {api.name}
-                          </span>
-                          <span
-                            style={{
-                              fontSize: "10px",
-                              color: isExhausted ? "#f59e0b" : "var(--muted)",
-                            }}
-                          >
-                            {api.provider === "local"
-                              ? "Unlimited (Local)"
-                              : `${Math.max(0, api.monthlyQuota - api.usedThisMonth)} calls left`}
-                          </span>
+                        <div className="failover-step-name">
+                          <span>{api.name}</span>
+                          {isExhausted && (
+                            <span className="failover-exhausted">
+                              <AlertCircle size={11} aria-hidden="true" /> Used
+                              up
+                            </span>
+                          )}
                         </div>
+
+                        <div className="failover-step-meta">
+                          {isLocal
+                            ? "Unlimited · runs in browser"
+                            : `${remaining.toLocaleString()} of ${quota.toLocaleString()} calls left`}
+                        </div>
+
+                        {!isLocal && quota > 0 && (
+                          <div
+                            className={`failover-meter ${
+                              usedPercent >= 100
+                                ? "is-empty"
+                                : usedPercent >= 80
+                                  ? "is-low"
+                                  : ""
+                            }`}
+                            aria-hidden="true"
+                          >
+                            <span
+                              className="failover-meter-fill"
+                              style={{ width: `${Math.max(4, usedPercent)}%` }}
+                            />
+                          </div>
+                        )}
                       </div>
 
                       {idx < arr.length - 1 && (
                         <span
-                          style={{
-                            color: "#00C9B7",
-                            opacity: 0.6,
-                            fontSize: "12px",
-                            flexShrink: 0,
-                          }}
-                        >
-                          ➔
-                        </span>
+                          className="failover-connector"
+                          aria-hidden="true"
+                        />
                       )}
                     </React.Fragment>
                   )
                 })}
+
+              {cloudApis.filter(
+                (a) => a.category === "pdf-compression" && a.enabled,
+              ).length === 0 && (
+                <span className="failover-empty">
+                  No providers are enabled in this pool yet.
+                </span>
+              )}
             </div>
           </div>
 
@@ -7273,116 +7164,128 @@ export default function AdminPanel({
               padding: "18px 22px",
             }}
           >
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                marginBottom: "12px",
-                flexWrap: "wrap",
-                gap: "8px",
-              }}
-            >
-              <div
-                style={{ display: "flex", alignItems: "center", gap: "8px" }}
-              >
-                <Key size={16} color="#00C9B7" />
-                <strong style={{ fontSize: "14px" }}>
-                  Verified Free API Key Dashboards & Direct Links
-                </strong>
+            <div className="api-vault-head">
+              <div className="api-vault-title">
+                <span className="api-vault-title-icon">
+                  <Key size={15} aria-hidden="true" />
+                </span>
+                <div>
+                  <strong>API key vault</strong>
+                  <span className="api-vault-hint">
+                    Grab a free key from any provider's dashboard —{" "}
+                    {cloudApis.length} providers linked.
+                  </span>
+                </div>
               </div>
-              <span style={{ fontSize: "11px", color: "var(--muted)" }}>
-                Click any dashboard link to view, copy, or refresh your free
-                keys anytime.
-              </span>
+              <div className="api-vault-search">
+                <Search size={14} aria-hidden="true" />
+                <input
+                  type="search"
+                  value={apiVaultQuery}
+                  onChange={(e) => setApiVaultQuery(e.target.value)}
+                  placeholder="Find a provider…"
+                  aria-label="Search API providers"
+                />
+              </div>
             </div>
 
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
-                gap: "10px",
-              }}
-            >
-              {cloudApis.map((api) => {
-                const hasKey = !!api.apiKey || api.provider === "local"
-                return (
-                  <div
-                    key={api.id}
-                    style={{
-                      padding: "10px 14px",
-                      borderRadius: "8px",
-                      background: "var(--bg)",
-                      border: "1px solid var(--border)",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: "8px",
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: "2px",
-                        overflow: "hidden",
-                      }}
-                    >
-                      <strong
-                        style={{
-                          fontSize: "12px",
-                          whiteSpace: "nowrap",
-                          textOverflow: "ellipsis",
-                          overflow: "hidden",
-                        }}
-                      >
-                        {api.name}
-                      </strong>
-                      <span
-                        style={{
-                          fontSize: "11px",
-                          color: hasKey ? "#10b981" : "var(--muted)",
-                        }}
-                      >
-                        {api.provider === "local"
-                          ? "In-Browser (No Key Needed)"
-                          : hasKey
-                            ? "✓ Active Key Installed"
-                            : "Click link to get free key"}
-                      </span>
-                    </div>
+            <div className="api-vault-list">
+              {cloudApis
+                .filter((api) => {
+                  const query = apiVaultQuery.trim().toLowerCase()
+                  return (
+                    !query ||
+                    `${api.name} ${api.provider} ${api.category}`
+                      .toLowerCase()
+                      .includes(query)
+                  )
+                })
+                .map((api, idx) => {
+                  const isLocal = api.provider === "local"
+                  const hasKey = isLocal || !!api.apiKey
+                  const statusClass = isLocal
+                    ? "is-local"
+                    : hasKey
+                      ? "is-active"
+                      : "is-missing"
+                  const categoryLabel =
+                    api.category === "pdf-compression"
+                      ? "PDF optimization"
+                      : api.category === "pdf-tools"
+                        ? "PDF tools"
+                        : api.category === "ocr-text"
+                          ? "OCR"
+                          : api.category === "image-tools"
+                            ? "Image compression"
+                            : api.category === "audio-speech"
+                              ? "Audio transcription"
+                              : "AI & translation"
 
-                    {api.dashboardUrl ? (
-                      <a
-                        href={api.dashboardUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="api-dashboard-badge"
-                        style={{
-                          fontSize: "11px",
-                          padding: "4px 8px",
-                          borderRadius: "6px",
-                          background: "rgba(0,201,183,0.12)",
-                          color: "#00C9B7",
-                          border: "1px solid rgba(0,201,183,0.3)",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: "4px",
-                          textDecoration: "none",
-                          fontWeight: 600,
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        Dashboard <ExternalLink size={11} />
-                      </a>
-                    ) : (
-                      <span style={{ fontSize: "10px", color: "var(--muted)" }}>
-                        Internal
+                  return (
+                    <div
+                      key={api.id}
+                      className="api-vault-row"
+                      style={{ animationDelay: `${idx * 40}ms` }}
+                    >
+                      <span className="api-vault-avatar" aria-hidden="true">
+                        {isLocal ? (
+                          <Cpu size={14} />
+                        ) : (
+                          api.name.trim().charAt(0).toUpperCase()
+                        )}
                       </span>
-                    )}
-                  </div>
+
+                      <div className="api-vault-info">
+                        <span className="api-vault-name" title={api.name}>
+                          {api.name}
+                        </span>
+                        <span className="api-vault-meta">
+                          <span
+                            className={`api-vault-status ${statusClass}`}
+                          >
+                            <span className="api-vault-dot" />
+                            {isLocal
+                              ? "No key needed"
+                              : hasKey
+                                ? "Key active"
+                                : "Free key available"}
+                          </span>
+                          <span className="api-vault-cat">
+                            {categoryLabel}
+                          </span>
+                        </span>
+                      </div>
+
+                      {api.dashboardUrl ? (
+                        <a
+                          href={api.dashboardUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="api-vault-open"
+                          aria-label={`Open ${api.name} dashboard`}
+                        >
+                          Open <ExternalLink size={11} aria-hidden="true" />
+                        </a>
+                      ) : (
+                        <span className="api-vault-internal">Built-in</span>
+                      )}
+                    </div>
+                  )
+                })}
+
+              {cloudApis.filter((api) => {
+                const query = apiVaultQuery.trim().toLowerCase()
+                return (
+                  !query ||
+                  `${api.name} ${api.provider} ${api.category}`
+                    .toLowerCase()
+                    .includes(query)
                 )
-              })}
+              }).length === 0 && (
+                <span className="api-vault-empty">
+                  No providers match "{apiVaultQuery.trim()}".
+                </span>
+              )}
             </div>
           </div>
 
@@ -7507,6 +7410,11 @@ export default function AdminPanel({
                 .map((api, index, filteredList) => {
                   const isFirst = index === 0
                   const isLast = index === filteredList.length - 1
+                  // Priority is per category, so the dropdown must offer the
+                  // provider's own category slots even in the combined view.
+                  const categoryApis = cloudApis
+                    .filter((a) => a.category === api.category)
+                    .sort((a, b) => a.priority - b.priority)
                   const isTesting = testingApiId === api.id
                   const isSaving = savingApiId === api.id
                   const health = apiHealthResults[api.id]
@@ -7615,7 +7523,7 @@ export default function AdminPanel({
                                   padding: 0,
                                 }}
                               >
-                                {filteredList.map((_, i) => (
+                                {categoryApis.map((_, i) => (
                                   <option
                                     key={i + 1}
                                     value={i + 1}
@@ -7642,15 +7550,17 @@ export default function AdminPanel({
                                 title="Move priority up"
                                 disabled={isFirst}
                                 onClick={async () => {
-                                  const updated = await moveApiPriority(
+                                  const result = await moveApiPriority(
                                     api.id,
                                     "up",
                                     api.category,
                                   )
-                                  setCloudApis(updated)
-                                  showToast(
-                                    `Moved ${api.name} up to Priority #${api.priority - 1}`,
-                                  )
+                                  setCloudApis(result.apis)
+                                  if (!result.syncedToServer) {
+                                    showToast(
+                                      "Priority moved on this device only; server sync failed.",
+                                    )
+                                  }
                                 }}
                                 style={{
                                   padding: "3px 6px",
@@ -7673,15 +7583,17 @@ export default function AdminPanel({
                                 title="Move priority down"
                                 disabled={isLast}
                                 onClick={async () => {
-                                  const updated = await moveApiPriority(
+                                  const result = await moveApiPriority(
                                     api.id,
                                     "down",
                                     api.category,
                                   )
-                                  setCloudApis(updated)
-                                  showToast(
-                                    `Moved ${api.name} down to Priority #${api.priority + 1}`,
-                                  )
+                                  setCloudApis(result.apis)
+                                  if (!result.syncedToServer) {
+                                    showToast(
+                                      "Priority moved on this device only; server sync failed.",
+                                    )
+                                  }
                                 }}
                                 style={{
                                   padding: "3px 6px",
@@ -7900,6 +7812,10 @@ export default function AdminPanel({
                                 <input
                                   aria-label={api.provider === "adobe" ? "Client ID" : "API Key"}
                                   type="text"
+                                  autoComplete="off"
+                                  spellCheck={false}
+                                  data-1p-ignore="true"
+                                  data-lpignore="true"
                                   value={editApiKeyInput}
                                   onChange={(e) =>
                                     setEditApiKeyInput(e.target.value)
@@ -7930,6 +7846,10 @@ export default function AdminPanel({
                                   <input
                                     aria-label="Client Secret"
                                     type="text"
+                                    autoComplete="off"
+                                    spellCheck={false}
+                                    data-1p-ignore="true"
+                                    data-lpignore="true"
                                     value={editApiSecretInput}
                                     onChange={(e) =>
                                       setEditApiSecretInput(e.target.value)
