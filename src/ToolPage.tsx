@@ -4469,7 +4469,7 @@ export default function ToolPage({
       {navigate && (
         <button
           type="button"
-          className="text-button"
+          className="back-to-workspace"
           onClick={() => {
             if (typeof window !== "undefined" && window.history.length > 1) {
               window.history.back()
@@ -4477,30 +4477,9 @@ export default function ToolPage({
               navigate("overview")
             }
           }}
-          style={{
-            display: "inline-flex",
-
-            alignItems: "center",
-
-            gap: "6px",
-
-            color: "var(--muted)",
-
-            fontSize: "12px",
-
-            cursor: "pointer",
-
-            marginBottom: "12px",
-
-            padding: "4px 0",
-
-            background: "none",
-
-            border: "none",
-          }}
           aria-label="Back to workspace"
         >
-          <ArrowLeft size={14} /> Back to workspace
+          <ArrowLeft size={16} /> Back to workspace
         </button>
       )}
       <div

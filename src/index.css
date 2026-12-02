@@ -2925,3 +2925,55 @@ main:has(.pro-paywall-panel) {
     animation: none;
   }
 }
+
+/* ============================================================================
+   BACK TO WORKSPACE
+   ============================================================================ */
+.back-to-workspace {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding: 8px 15px 8px 13px;
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.2;
+  transition: background .2s ease, border-color .2s ease, color .2s ease, transform .2s ease, box-shadow .2s ease;
+  animation: back-to-workspace-in .4s cubic-bezier(.22, 1, .36, 1) backwards;
+}
+
+.back-to-workspace svg {
+  flex-shrink: 0;
+  transition: transform .2s ease;
+}
+
+.back-to-workspace:hover {
+  background: rgba(var(--accent-rgb), .18);
+  border-color: var(--accent);
+  color: var(--text);
+  transform: translateY(-1px);
+  box-shadow: 0 0 0 3px rgba(var(--accent-rgb), .1), 0 6px 16px rgba(var(--accent-rgb), .16);
+}
+
+.back-to-workspace:hover svg {
+  transform: translateX(-3px);
+}
+
+.back-to-workspace:active {
+  transform: translateY(0) scale(.98);
+}
+
+@keyframes back-to-workspace-in {
+  from {
+    opacity: 0;
+    transform: translateX(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
