@@ -703,6 +703,26 @@
   pointer-events: none;
 }
 
+.transfer-paste-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+
+.transfer-paste-row > span {
+  color: var(--transfer-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.transfer-paste-button {
+  min-height: 37px;
+  padding: 8px 13px;
+  font-size: 12px;
+}
+
 .transfer-empty-state {
   display: flex;
   flex-direction: column;
@@ -1411,6 +1431,15 @@
   .transfer-dropzone {
     min-height: 168px;
     padding: 22px 14px;
+  }
+
+  .transfer-paste-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .transfer-paste-row > span {
+    text-align: center;
   }
 
   .transfer-code-input-row {
