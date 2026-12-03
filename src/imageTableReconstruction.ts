@@ -510,6 +510,45 @@ function inferColumnKinds(columns: ImageTableColumn[], rows: ImageTableRow[]): v
   })
 }
 
+function trimLeadingPreamble(
+  lines: PositionedLine[],
+  medianHeight: number,
+): PositionedLine[] {
+  if (lines.length < 3) return lines
+
+  const singleGroup = (line: PositionedLine) => {
+    for (let index = 1; index < line.words.length; index++) {
+      const previous = line.words[index - 1]
+      const gap = line.words[index].box.x - (previous.box.x + previous.box.width)
+      if (gap > Math.max(9, medianHeight * 0.85)) return false
+    }
+    return true
+  }
+  const top = (line: PositionedLine) => median(line.words.map((word) => word.box.y))
+  const pitch =
+    median(
+      lines
+        .slice(1)
+        .map((line, index) => top(line) - top(lines[index]))
+        .filter((gap) => gap > medianHeight * 0.5),
+    ) || medianHeight * 1.6
+
+  // A title or paragraph set apart above the table is page framing, not a row.
+  // Rows inside a table sit at a regular pitch, so only drop leading single-group
+  // lines separated by a wider gap, and never leave a body with no multi-column line.
+  let first = 0
+  while (
+    first < lines.length - 1 &&
+    singleGroup(lines[first]) &&
+    top(lines[first + 1]) - top(lines[first]) > pitch * 1.35
+  ) {
+    first++
+  }
+  if (!first) return lines
+  const rest = lines.slice(first)
+  return rest.some((line) => !singleGroup(line)) ? rest : lines
+}
+
 function buildRows(
   lines: PositionedLine[],
   columns: ImageTableColumn[],
@@ -644,6 +683,24 @@ function buildRows(
   return rows
 }
 
+function trimLeadingNonValueRows(
+  rows: ImageTableRow[],
+  columns: ImageTableColumn[],
+): ImageTableRow[] {
+  if (!columns.some((column) => column.kind === "amount")) return rows
+
+  const hasAmount = (row: ImageTableRow) =>
+    row.cells.some(
+      (cell, index) =>
+        columns[index].kind === "amount" && cell.value && parseFinancialAmount(cell.value) !== null,
+    )
+
+  const first = rows.findIndex(hasAmount)
+  // Title and column-heading lines sit above the numeric body and contain no
+  // amounts of their own; the inferred column kinds already carry the labels.
+  return first > 0 ? rows.slice(first) : rows
+}
+
 function tableConfidence(table: ImageTable): number {
   const cells = table.rows.flatMap((row) => row.cells).filter((cell) => cell.value)
   if (!cells.length) return 0
@@ -754,11 +811,12 @@ export function reconstructImageTable(page: LocalOcrPage): ImageTable {
     kind: "unknown",
     confidence: structureConfidence,
   }))
-  const rows = buildRows(body, columns, boundaries)
+  const rows = buildRows(trimLeadingPreamble(body, medianHeight), columns, boundaries)
   inferColumnKinds(columns, rows)
+  const dataRows = trimLeadingNonValueRows(rows, columns)
   const table: ImageTable = {
     columns,
-    rows,
+    rows: dataRows,
     confidence: 0,
     structureConfidence,
     warnings: [

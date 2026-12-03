@@ -352,12 +352,45 @@ test("wide title above a headerless table does not hide the column gutters", () 
     ],
   })
   assert.equal(table.columns.length, 6)
+  assert.equal(table.rows.length, 3)
+  assert.equal(table.rows[0].cells[0].value, "Laptop")
   const laptop = table.rows.find((row) => row.cells[0].value === "Laptop")
   assert.ok(laptop)
   assert.deepEqual(
     plain(laptop.cells.slice(1).map((cell) => cell.value)),
     ["North", "12500", "13800", "14200", "15100"],
   )
+})
+
+test("a header line above a headerless table does not become a spreadsheet row", () => {
+  const { reconstructImageTable } = loadModule("imageTableReconstruction.ts")
+  const columns = [
+    { x: 30, width: 70 },
+    { x: 120, width: 80 },
+    { x: 220, width: 70, align: "right" },
+    { x: 320, width: 70, align: "right" },
+    { x: 420, width: 70, align: "right" },
+    { x: 520, width: 80, align: "right" },
+  ]
+  const line = (values, y) =>
+    visualLine(
+      columns.map((column, index) =>
+        values[index] ? { ...column, text: values[index] } : null,
+      ),
+      y,
+    )
+  const table = reconstructImageTable({
+    text: "Quarterly sales",
+    confidence: 0.93,
+    lines: [
+      visualLine([{ x: 30, width: 560, text: "Quarterly sales" }], 15),
+      line(["Product", "Region", "Q1 Sales", "Q2 Sales", "Q3 Sales", "Q4 Sales"], 100),
+      line(["Laptop", "North", "12500", "13800", "14200", "15100"], 170),
+      line(["Mouse", "South", "1500", "1700", "1900", "2200"], 240),
+    ],
+  })
+  assert.equal(table.rows.length, 2)
+  assert.equal(table.rows[0].cells[0].value, "Laptop")
 })
 
 test("modest skew is normalized while severe skew blocks unreliable output", () => {
