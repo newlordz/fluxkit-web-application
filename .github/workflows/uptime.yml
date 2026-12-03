@@ -1,0 +1,22 @@
+name: Uptime
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Site and database reachable
+        run: |
+          curl -fsS --max-time 20 --retry 2 https://masterfilepro.com/ > /dev/null
+          body=$(curl -fsS --max-time 30 --retry 2 https://masterfilepro.com/api/db/status)
+          echo "$body"
+          echo "$body" | grep -q '"ok":true' || exit 1
