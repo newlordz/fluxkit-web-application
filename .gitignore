@@ -24,3 +24,4 @@ logs/
 .vercel
 data/
 *.db.json
+eng.traineddata

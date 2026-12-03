@@ -321,6 +321,45 @@ test("headerless reconstruction uses persistent gutters and right-aligned amount
   assert.equal(table.warnings[0].code, "inferred_columns")
 })
 
+test("wide title above a headerless table does not hide the column gutters", () => {
+  const { reconstructImageTable } = loadModule("imageTableReconstruction.ts")
+  const columns = [
+    { x: 30, width: 70 },
+    { x: 120, width: 80 },
+    { x: 220, width: 70, align: "right" },
+    { x: 320, width: 70, align: "right" },
+    { x: 420, width: 70, align: "right" },
+    { x: 520, width: 80, align: "right" },
+  ]
+  const line = (values, y) =>
+    visualLine(
+      columns.map((column, index) =>
+        values[index] ? { ...column, text: values[index] } : null,
+      ),
+      y,
+    )
+  const table = reconstructImageTable({
+    text: "Sales Dataset for Image-to-Excel Conversion Testing",
+    confidence: 0.93,
+    lines: [
+      visualLine(
+        [{ x: 30, width: 560, text: "Sales Dataset for Image-to-Excel Conversion Testing" }],
+        15,
+      ),
+      line(["Laptop", "North", "12500", "13800", "14200", "15100"], 70),
+      line(["Tablet", "South", "8400", "9100", "9500", "9800"], 100),
+      line(["Mouse", "South", "1500", "1700", "1900", "2200"], 130),
+    ],
+  })
+  assert.equal(table.columns.length, 6)
+  const laptop = table.rows.find((row) => row.cells[0].value === "Laptop")
+  assert.ok(laptop)
+  assert.deepEqual(
+    plain(laptop.cells.slice(1).map((cell) => cell.value)),
+    ["North", "12500", "13800", "14200", "15100"],
+  )
+})
+
 test("modest skew is normalized while severe skew blocks unreliable output", () => {
   const { reconstructImageTable, assessImageTable } = loadModule(
     "imageTableReconstruction.ts",
@@ -560,7 +599,12 @@ test("cloud request sends consent and keeps local output usable when quota fails
         createElement: () => ({
           width: 0,
           height: 0,
-          getContext: () => ({ fillRect() {}, drawImage() {} }),
+          getContext: () => ({
+            fillRect() {},
+            drawImage() {},
+            getImageData: () => ({ data: new Uint8ClampedArray(0), width: 0, height: 0 }),
+            putImageData() {},
+          }),
           toBlob: (callback) => callback(new Blob(["prepared"], { type: "image/jpeg" })),
         }),
       },
@@ -613,7 +657,12 @@ test("poor local extraction offers consent-based cloud help without making a net
         createElement: () => ({
           width: 0,
           height: 0,
-          getContext: () => ({ fillRect() {}, drawImage() {} }),
+          getContext: () => ({
+            fillRect() {},
+            drawImage() {},
+            getImageData: () => ({ data: new Uint8ClampedArray(0), width: 0, height: 0 }),
+            putImageData() {},
+          }),
           toBlob: (callback) => callback(new Blob(["prepared"], { type: "image/png" })),
         }),
       },

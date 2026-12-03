@@ -206,12 +206,74 @@ async function decodeImage(file: File, signal?: AbortSignal): Promise<{
   }
 }
 
+function removeGridLines(context: CanvasRenderingContext2D, width: number, height: number): void {
+  const image = context.getImageData(0, 0, width, height)
+  const data = image.data
+  const dark = new Uint8Array(width * height)
+  for (let index = 0; index < dark.length; index++) {
+    const pixel = index * 4
+    dark[index] =
+      0.299 * data[pixel] + 0.587 * data[pixel + 1] + 0.114 * data[pixel + 2] < 100 ? 1 : 0
+  }
+
+  const rowDark = new Uint32Array(height)
+  const columnDark = new Uint32Array(width)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (!dark[y * width + x]) continue
+      rowDark[y]++
+      columnDark[x]++
+    }
+  }
+
+  // Ruled tables make the OCR engine treat whole rows as single cells. Only thin
+  // runs are rules; taller dark bands are header fills and must keep their text.
+  for (let y = 0; y < height; ) {
+    if (rowDark[y] <= width * 0.5) {
+      y++
+      continue
+    }
+    let end = y
+    while (end < height && rowDark[end] > width * 0.5) end++
+    if (end - y <= 4) {
+      for (let row = y; row < end; row++) {
+        for (let x = 0; x < width; x++) {
+          const pixel = (row * width + x) * 4
+          data[pixel] = data[pixel + 1] = data[pixel + 2] = 255
+        }
+      }
+    }
+    y = end
+  }
+
+  for (let x = 0; x < width; ) {
+    if (columnDark[x] <= height * 0.35) {
+      x++
+      continue
+    }
+    let end = x
+    while (end < width && columnDark[end] > height * 0.35) end++
+    if (end - x <= 4) {
+      for (let column = x; column < end; column++) {
+        for (let y = 0; y < height; y++) {
+          const pixel = (y * width + column) * 4
+          data[pixel] = data[pixel + 1] = data[pixel + 2] = 255
+        }
+      }
+    }
+    x = end
+  }
+
+  context.putImageData(image, 0, 0)
+}
+
 async function renderImage(
   file: File,
   maxSide: number,
   mimeType: "image/png" | "image/jpeg",
   quality: number,
   signal?: AbortSignal,
+  cleanTableLines = false,
 ): Promise<Blob> {
   validateImageFile(file)
   throwIfAborted(signal)
@@ -249,6 +311,7 @@ async function renderImage(
     context.fillRect(0, 0, canvas.width, canvas.height)
     context.drawImage(source, 0, 0, canvas.width, canvas.height)
     throwIfAborted(signal)
+    if (cleanTableLines) removeGridLines(context, canvas.width, canvas.height)
 
     const blob = await abortable(
       new Promise<Blob>((resolve, reject) => {
@@ -274,7 +337,7 @@ export async function prepareImageForOcr(
   file: File,
   signal?: AbortSignal,
 ): Promise<Blob> {
-  return renderImage(file, MAX_OCR_SIDE, "image/png", 1, signal)
+  return renderImage(file, MAX_OCR_SIDE, "image/png", 1, signal, true)
 }
 
 export async function prepareImageForCloud(

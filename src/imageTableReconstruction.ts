@@ -396,16 +396,20 @@ function inferBoundaries(lines: PositionedLine[], medianHeight: number): {
   confidence: number
 } {
   const strictGaps = findGaps(lines, medianHeight)
-  const gaps = strictGaps.length
-    ? strictGaps
-    : findGaps(lines, medianHeight, Math.max(1, Math.floor(lines.length * 0.18)))
-  const strong = gaps.filter(
-    (gap) => gap.width >= medianHeight * 0.45 && gap.support / lines.length >= 0.35,
-  )
-  const relaxed = gaps.filter(
+  // A title or preamble line above the table can cover a gutter bin on its own,
+  // hiding it from the strict pass, so near-empty bins are merged back in.
+  const quiet = Math.min(2, Math.max(1, Math.floor(lines.length * 0.18)))
+  const gaps = strictGaps.slice()
+  for (const gap of findGaps(lines, medianHeight, quiet)) {
+    const overlaps = gaps.some(
+      (existing) =>
+        Math.abs(existing.x - gap.x) < (existing.width + gap.width) / 2 + medianHeight * 0.5,
+    )
+    if (!overlaps) gaps.push(gap)
+  }
+  let candidates = gaps.filter(
     (gap) => gap.width >= medianHeight * 0.3 && gap.support / lines.length >= 0.2,
   )
-  let candidates = strong.length ? strong : relaxed
 
   if (!candidates.length) {
     const anchors = rightEdgeAnchors(lines, medianHeight)
