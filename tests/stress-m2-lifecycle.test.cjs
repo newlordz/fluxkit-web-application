@@ -720,7 +720,7 @@ test("UI Mounting Route 5: #watermark mounts dropzone, watermark text, opacity d
   assert.match(html, /Add Watermark/)
 })
 
-test("UI Mounting Route 6: #sign-pdf mounts dropzone, signature canvas, ink palette, clear button, signer name input, placement selector, and action button", () => {
+test("UI Mounting Route 6: #sign-pdf mounts the Sign Studio PDF picker", () => {
   const { load } = createDOMEnv("sign-pdf")
   const App = load("App").default
   const html = renderToStaticMarkup(React.createElement(App))
@@ -729,33 +729,12 @@ test("UI Mounting Route 6: #sign-pdf mounts dropzone, signature canvas, ink pale
   assert.match(html, /File tools/)
   assert.doesNotMatch(html, /404 · A SMALL DETOUR/)
 
-  // Dropzone
-  assert.match(html, /class="dropzone"/)
-
-  // Signature drawing canvas pad
-  assert.match(html, /Draw Signature Canvas Pad/)
-  assert.match(html, /<canvas width="360" height="120"/)
-
-  // Ink color controls
-  assert.match(html, /aria-label="Ink color #0f172a"/)
-  assert.match(html, /aria-label="Ink color #1d4ed8"/)
-  assert.match(html, /aria-label="Ink color #4338ca"/)
-
-  // Clear signature button
-  assert.match(html, /Clear Signature/)
-
-  // Signer name typed input
-  assert.match(html, /Signer Name \(Badge \/ Typed\)/)
-  assert.match(html, /placeholder="e\.g\. Jamie Davis"/)
-
-  // Signature page and position selectors
-  assert.match(html, /Signature Page/)
-  assert.match(html, /Signature Position/)
-  assert.match(html, /Bottom right/)
-  assert.match(html, /Top right/)
-
-  // Action button
-  assert.match(html, /Stamp Signature on PDF/)
+  // Sign Studio shell and its local-first PDF picker
+  assert.match(html, /class="ss-shell"/)
+  assert.match(html, /class="ss-drop"/)
+  assert.match(html, /Choose a PDF to sign/)
+  assert.match(html, /accept="\.pdf,application\/pdf"/)
+  assert.match(html, /flattened on download/)
 })
 
 test("UI Mounting Route 7: #rotate-pdf mounts dropzone, rotation angle selector, and 'Rotate PDF' button", () => {
