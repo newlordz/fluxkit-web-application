@@ -60,6 +60,7 @@ import {
 import {
   familyMemberIds,
   isFamilyTail,
+  isSameFamilySwitch,
   toolFamilyFor,
   type ToolFamily,
 } from "./toolFamilies"
@@ -137,6 +138,7 @@ const AudioToText = lazy(() => import("./AudioToText"))
 const AdminPanel = lazy(() => import("./AdminPanel"))
 const ProActivationModal = lazy(() => import("./ProActivationModal"))
 const ImageShowcaseViewer = lazy(() => import("./ImageShowcaseViewer"))
+const SignerPortal = lazy(() => import("./SignerPortal"))
 const VisitorPassStudio = lazy(() => import("./VisitorPassStudio"))
 const FileTransferTool = lazy(() => import("./FileTransferTool"))
 
@@ -415,19 +417,9 @@ function ToolCard({
             )
           })()}
           <span
-            className={`tool-badge ${
-              tool.integrationRequired
-                ? "badge-backend"
-                : tool.available
-                  ? "badge-live"
-                  : "badge-soon"
-            }`}
+            className={`tool-badge ${tool.available ? "badge-live" : "badge-soon"}`}
           >
-            {tool.integrationRequired
-              ? "Backend required"
-              : tool.available
-                ? "Open tool"
-                : "Coming soon"}{" "}
+            {tool.available ? "Open tool" : "Coming soon"}{" "}
             <ArrowRight size={12} />
           </span>
         </span>
@@ -1024,7 +1016,13 @@ export default function App() {
     }
 
     const path = pathForPage(id)
-    window.history.pushState({}, "", path || `/#${id}`)
+    // Tabs on one merged card replace the current entry so Back exits the card
+    // instead of retracing every tool the user opened inside it.
+    if (isSameFamilySwitch(page.split("?")[0], id)) {
+      window.history.replaceState({}, "", path || `/#${id}`)
+    } else {
+      window.history.pushState({}, "", path || `/#${id}`)
+    }
 
     setPage(id)
 
@@ -1196,6 +1194,13 @@ export default function App() {
     return (
       <Suspense fallback={<RouteLoading />}>
         <ImageShowcaseViewer />
+      </Suspense>
+    )
+
+  if (page.startsWith("sign/") && page.length > 5)
+    return (
+      <Suspense fallback={<RouteLoading />}>
+        <SignerPortal token={page.slice(5)} />
       </Suspense>
     )
 

@@ -7,6 +7,7 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  ClipboardPaste,
   Copy,
   File as FileIcon,
   FileUp,
@@ -149,9 +150,48 @@ export default function FileTransferTool({ initialRoom = "", onBack }: FileTrans
     setCopied(null)
   }
 
-  const addFiles = (files: File[]) => {
+  const addFiles = useCallback((files: File[]) => {
+    if (files.length === 0) return
     const rejection = transfer.enqueueFiles(files)
     setLocalError(rejection)
+  }, [transfer.enqueueFiles])
+
+  useEffect(() => {
+    if (mode !== "send" || !transfer.roomCode) return
+    const handlePaste = (event: ClipboardEvent) => {
+      const target = event.target as HTMLElement | null
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return
+      const files = Array.from(event.clipboardData?.files || [])
+      if (files.length === 0) return
+      event.preventDefault()
+      addFiles(files)
+    }
+    window.addEventListener("paste", handlePaste)
+    return () => window.removeEventListener("paste", handlePaste)
+  }, [mode, transfer.roomCode, addFiles])
+
+  const pasteFromClipboard = async () => {
+    try {
+      if (!navigator.clipboard?.read) throw new Error("Clipboard API unavailable")
+      const items = await navigator.clipboard.read()
+      const files: File[] = []
+      for (const item of items) {
+        for (const type of item.types) {
+          if (type.startsWith("text/")) continue
+          const blob = await item.getType(type)
+          const extension = (type.split("/")[1] || "png").split("+")[0]
+          const stamp = new Date().toISOString().replace(/[:.]/g, "-")
+          files.push(new File([blob], `pasted-${stamp}.${extension}`, { type }))
+        }
+      }
+      if (files.length === 0) {
+        setLocalError("Nothing to paste. Copy a file or screenshot, then try again.")
+        return
+      }
+      addFiles(files)
+    } catch {
+      setLocalError("Clipboard access was blocked. Click this page and press Ctrl+V (⌘V on Mac) instead.")
+    }
   }
 
   const copyValue = async (value: string, kind: "code" | "link") => {
@@ -302,6 +342,12 @@ export default function FileTransferTool({ initialRoom = "", onBack }: FileTrans
                 event.target.value = ""
               }}
             />
+            <div className="transfer-paste-row">
+              <button type="button" className="transfer-secondary transfer-paste-button" onClick={() => void pasteFromClipboard()}>
+                <ClipboardPaste size={16} /> Paste a copied file
+              </button>
+              <span>or press Ctrl+V (⌘V on Mac) after copying a file or screenshot</span>
+            </div>
 
             {transfer.outbound.length === 0 ? (
               <div className="transfer-empty-state"><FileIcon size={25} /><strong>No files selected yet</strong><p>Files wait here until the other device connects and accepts them.</p></div>

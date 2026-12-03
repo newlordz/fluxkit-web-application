@@ -46,6 +46,14 @@ import {
   Receipt,
   BarChart3,
 } from "lucide-react"
+
+const CSV_FORMULA_PREFIX = /^[=+\-@\t\r]/
+
+function escapeCsvField(value: unknown): string {
+  const text = value == null ? "" : String(value)
+  const safe = CSV_FORMULA_PREFIX.test(text) ? `'${text}` : text
+  return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe
+}
 import {
   getCloudApis,
   saveCloudApis,
@@ -184,6 +192,7 @@ const API_CATEGORY_LABELS: Record<string, string> = {
   "image-tools": "Image compression",
   "audio-speech": "Audio transcription",
   "ai-text": "AI & translation",
+  finance: "Finance & rates",
 }
 
 // Free tiers worth offering as templates even when they are not in the pool yet.
@@ -1402,18 +1411,19 @@ export default function AdminPanel({
           "Last Login At",
         ]
         const rows = usersToExport.map((u) => [
-          `"${u.id}"`,
-          `"${(u.name || "").replace(/"/g, '""')}"`,
-          `"${(u.email || "").replace(/"/g, '""')}"`,
-          `"${u.role || "user"}"`,
-          `"${u.subscriptionTier || "standard"}"`,
-          `"${u.proStatus || "none"}"`,
-          `"${u.createdAt || ""}"`,
-          `"${u.lastLoginAt || ""}"`,
+          u.id,
+          u.name || "",
+          u.email || "",
+          u.role || "user",
+          u.subscriptionTier || "standard",
+          u.proStatus || "none",
+          u.createdAt || "",
+          u.lastLoginAt || "",
         ])
-        content = [headers.join(","), ...rows.map((r) => r.join(","))].join(
-          "\n",
-        )
+        content = [
+          headers.join(","),
+          ...rows.map((r) => r.map(escapeCsvField).join(",")),
+        ].join("\n")
         mimeType = "text/csv;charset=utf-8;"
         filename = `masterfilepro-users-${new Date().toISOString().slice(0, 10)}.csv`
       }
@@ -6382,7 +6392,7 @@ export default function AdminPanel({
               <a
                 href="https://free-apis.github.io/#/browse"
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 style={{
                   fontSize: "12px",
                   padding: "8px 14px",
@@ -6708,7 +6718,7 @@ export default function AdminPanel({
                         className="api-template-keylink"
                         href={selectedApiTemplate.dashboardUrl}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                       >
                         Get a free {selectedApiTemplate.name} key{" "}
                         <ExternalLink size={11} aria-hidden="true" />
@@ -6805,6 +6815,9 @@ export default function AdminPanel({
                         </option>
                         <option value="ai-text">
                           AI Summarization & Translation
+                        </option>
+                        <option value="finance">
+                          Currency & Exchange Rates
                         </option>
                       </select>
                     </div>
@@ -7219,7 +7232,9 @@ export default function AdminPanel({
                             ? "Image compression"
                             : api.category === "audio-speech"
                               ? "Audio transcription"
-                              : "AI & translation"
+                              : api.category === "finance"
+                                ? "Finance & rates"
+                                : "AI & translation"
 
                   return (
                     <div
@@ -7260,7 +7275,7 @@ export default function AdminPanel({
                         <a
                           href={api.dashboardUrl}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="api-vault-open"
                           aria-label={`Open ${api.name} dashboard`}
                         >
@@ -7321,6 +7336,10 @@ export default function AdminPanel({
                 id: "ai-text",
                 label: `AI & Translation (${cloudApis.filter((a) => a.category === "ai-text").length})`,
               },
+              {
+                id: "finance",
+                label: `Finance & Rates (${cloudApis.filter((a) => a.category === "finance").length})`,
+              },
             ].map((cat) => (
               <button
                 key={cat.id}
@@ -7374,7 +7393,9 @@ export default function AdminPanel({
                           ? "Image Compression & Optimization APIs"
                           : apiCategoryFilter === "audio-speech"
                             ? "Audio Transcription & Speech APIs"
-                            : "AI Summarization & Translation APIs"}
+                            : apiCategoryFilter === "finance"
+                              ? "Currency & Exchange Rate APIs"
+                              : "AI Summarization & Translation APIs"}
                 </h3>
                 <p
                   style={{
@@ -7624,7 +7645,7 @@ export default function AdminPanel({
                               <a
                                 href={api.dashboardUrl}
                                 target="_blank"
-                                rel="noreferrer"
+                                rel="noopener noreferrer"
                                 className="api-dashboard-badge"
                                 style={{
                                   fontSize: "10px",

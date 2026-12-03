@@ -301,13 +301,14 @@ test("Challenger M6: Subtitle SRT and TXT formatting handle timestamp edge cases
   assert.match(txt, /Speaker 2: Special chars/)
 })
 
-test("Challenger M6: Route #audio-text strictly preserves verbatim 'Backend not connected' on initial mount", () => {
+test("Challenger M6: Route #audio-text shows the local-first status on initial mount", () => {
   const { load } = createDOMEnv("audio-text")
   const App = load("App").default
   const html = renderToStaticMarkup(React.createElement(App))
 
-  // CRITICAL REGRESSION INVARIANT per workspace.test.cjs:129
-  assert.match(html, /Backend not connected/, "Must display 'Backend not connected' invariant")
+  // CRITICAL REGRESSION INVARIANT per workspace.test.cjs:129 — customer copy must stay free of infrastructure wording.
+  assert.match(html, /Transcribes in your browser/, "Must show the local transcription status")
+  assert.doesNotMatch(html, /Backend/i, "Must not expose infrastructure wording to customers")
   assert.match(html, /dropzone|drag/i, "Must contain active audio dropzone")
   assert.ok(!html.includes("Coming soon"), "Must not display 'Coming soon'")
   assert.ok(!html.includes("404 · A SMALL DETOUR"), "Must not display 404")

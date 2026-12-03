@@ -115,13 +115,23 @@ test("authentication cannot succeed without a server adapter", () => {
     /not connected/,
   )
 })
-test("catalog routes are unique and audio is a distinct backend-dependent category", () => {
+test("same-card tab switches replace browser history instead of stacking", () => {
+  const { isSameFamilySwitch } = sourceLoader()("toolFamilies")
+  assert.equal(isSameFamilySwitch("merge-pdf", "split-pdf"), true)
+  assert.equal(isSameFamilySwitch("image-crop", "edit-image"), true)
+  assert.equal(isSameFamilySwitch("qr-vcard", "qr-connect"), true)
+  assert.equal(isSameFamilySwitch("merge-pdf", "qr-vcard"), false)
+  assert.equal(isSameFamilySwitch("overview", "merge-pdf"), false)
+  assert.equal(isSameFamilySwitch("merge-pdf", "merge-pdf"), true)
+})
+test("catalog routes are unique and audio is a live local-first category", () => {
   const { tools, categories } = sourceLoader()("config")
   assert.equal(new Set(tools.map((t) => t.id)).size, tools.length)
   assert.ok(categories.includes("Audio tools"))
   const audio = tools.find((t) => t.id === "audio-text")
   assert.equal(audio.category, "Audio tools")
-  assert.equal(audio.integrationRequired, true)
+  assert.equal(audio.available, true)
+  assert.equal(audio.formatBadge, "AUDIO")
   const passport = tools.find((t) => t.id === "passport-photo")
   assert.equal(passport.category, "File tools")
   assert.equal(passport.available, true)
@@ -178,7 +188,7 @@ for (const route of [
         /Account created|Email sent|Successfully signed in/,
       )
     }
-    if (route === "audio-text") assert.match(html, /Backend not connected/)
+    if (route === "audio-text") assert.match(html, /Transcribes in your browser/)
   })
 }
 

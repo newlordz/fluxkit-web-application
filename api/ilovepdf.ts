@@ -282,8 +282,10 @@ export default async function handler(req: any, res: any) {
           res.end?.(JSON.stringify({ ok: false, error: data.name || "Invalid iLovePDF Key" }))
       }
     } catch (err: any) {
-      res.status?.(500)?.json?.({ ok: false, error: err.message }) ||
-        res.end?.(JSON.stringify({ ok: false, error: err.message }))
+      console.error("iLovePDF status check failed", err)
+      const message = "iLovePDF credential check is temporarily unavailable."
+      res.status?.(500)?.json?.({ ok: false, error: message }) ||
+        res.end?.(JSON.stringify({ ok: false, error: message }))
     }
     return
   }
@@ -501,8 +503,10 @@ export default async function handler(req: any, res: any) {
     res.status?.(200)?.json?.(responsePayload) ||
       res.end?.(JSON.stringify(responsePayload))
   } catch (err: any) {
-    res.status?.(500)?.json?.({ error: err.message }) ||
-      res.end?.(JSON.stringify({ error: err.message }))
+    console.error("iLovePDF conversion failed", err)
+    const message = "iLovePDF processing failed. Try again or use the built-in engine."
+    res.status?.(500)?.json?.({ error: message }) ||
+      res.end?.(JSON.stringify({ error: message }))
   } finally {
     if (usageId && !succeeded) {
       await completeApiCall(usageId, "error")

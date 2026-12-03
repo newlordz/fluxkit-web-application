@@ -17,6 +17,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       tables: rows[0]?.tables ?? "0",
     })
   } catch (err: any) {
-    return json(res, 500, { ok: false, error: err?.message || "Database unreachable" })
+    console.error("Database status check failed", err)
+    return json(res, 500, { ok: false, error: "Database unreachable" })
   }
 }

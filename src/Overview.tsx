@@ -394,7 +394,7 @@ export default function Overview({
         {
           id: "sign-pdf",
           name: "Sign PDF",
-          desc: "Draw digital signature or add verified timestamp",
+          desc: "Multi-signer signatures with a hash-chained audit trail",
           category: "edit" as const,
           badge: "Sign",
         },

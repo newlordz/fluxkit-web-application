@@ -11,6 +11,10 @@ import ImageEnhanceStudio from "./ImageEnhanceStudio"
 
 import HumanizerStudio from "./HumanizerStudio"
 
+import BulkLettersStudio from "./BulkLettersStudio"
+
+import SignStudio from "./SignStudio"
+
 import { isPassportImageFile } from "./passportPhoto"
 
 import { isEditableImageFile } from "./imageEditing"
@@ -4469,38 +4473,11 @@ export default function ToolPage({
       {navigate && (
         <button
           type="button"
-          className="text-button"
-          onClick={() => {
-            if (typeof window !== "undefined" && window.history.length > 1) {
-              window.history.back()
-            } else {
-              navigate("overview")
-            }
-          }}
-          style={{
-            display: "inline-flex",
-
-            alignItems: "center",
-
-            gap: "6px",
-
-            color: "var(--muted)",
-
-            fontSize: "12px",
-
-            cursor: "pointer",
-
-            marginBottom: "12px",
-
-            padding: "4px 0",
-
-            background: "none",
-
-            border: "none",
-          }}
+          className="back-to-workspace"
+          onClick={() => navigate("overview")}
           aria-label="Back to workspace"
         >
-          <ArrowLeft size={14} /> Back to workspace
+          <ArrowLeft size={16} /> Back to workspace
         </button>
       )}
       <div
@@ -4709,6 +4686,10 @@ export default function ToolPage({
         </div>
       ) : tool.id === "humanizer" ? (
         <HumanizerStudio toolId={tool.id} onComplete={onComplete} />
+      ) : tool.id === "bulk-letters" ? (
+        <BulkLettersStudio onComplete={onComplete} currentUser={currentUser} />
+      ) : tool.id === "sign-pdf" ? (
+        <SignStudio onComplete={onComplete} initialFile={files[0]} signedIn={Boolean(currentUser)} />
       ) : tool.id === "export-pdf" ? (
         <div className="panel" style={{ padding: "28px", maxWidth: "920px" }}>
           <h2 style={{ marginBottom: "8px" }}>Export your PDF</h2>

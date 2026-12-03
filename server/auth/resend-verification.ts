@@ -19,7 +19,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     }
     if (user.email_verified) return json(res, 200, { ok: true, alreadyVerified: true })
 
-    if (!verificationMailConfigured()) {
+    if (!(await verificationMailConfigured())) {
       return json(res, 503, { ok: false, error: "Verification email is not configured. Please contact support." })
     }
 

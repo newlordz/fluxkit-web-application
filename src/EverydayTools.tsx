@@ -1499,18 +1499,11 @@ export default function EverydayToolPage({
       {navigate && (
         <button
           type="button"
-          className="text-button"
-          onClick={() => {
-            if (typeof window !== "undefined" && window.history.length > 1) {
-              window.history.back()
-            } else {
-              navigate("overview")
-            }
-          }}
-          style={{ display: "inline-flex", alignItems: "center", gap: 6, marginBottom: 12 }}
+          className="back-to-workspace"
+          onClick={() => navigate("overview")}
           aria-label="Back to workspace"
         >
-          <ArrowLeft size={14} /> Back to workspace
+          <ArrowLeft size={16} /> Back to workspace
         </button>
       )}
       <div className="eyebrow">

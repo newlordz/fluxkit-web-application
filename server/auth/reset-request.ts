@@ -23,7 +23,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     // that was meant to be discarded.
     if (isDisposableEmailAddress(email)) return json(res, 200, { ok: true, message: sentMessage })
 
-    if (!passwordRecoveryConfigured()) {
+    if (!(await passwordRecoveryConfigured())) {
       return json(res, 503, { ok: false, error: "Password recovery email is not configured. Please contact support." })
     }
 

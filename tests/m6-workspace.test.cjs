@@ -170,22 +170,19 @@ test("M6 Suite 1: Route #audio-text mounts active UI without 404 or Coming soon"
   assert.match(html, /dropzone|Record Mic|recording/i, "Must contain active audio inputs")
 })
 
-test("M6 Suite 1: Route #audio-text strictly preserves verbatim 'Backend not connected' invariant", () => {
+test("M6 Suite 1: Route #audio-text shows the local-first status on initial render", () => {
   const { load } = createDOMEnv("audio-text")
   const App = load("App").default
   const html = renderToStaticMarkup(React.createElement(App))
 
   // CRITICAL REGRESSION INVARIANT per workspace.test.cjs:129 & stress-m1.test.cjs:436
+  assert.match(html, /Transcribes in your browser/, "Must show the local transcription status")
   assert.match(
     html,
-    /Backend not connected/,
-    "Must preserve verbatim 'Backend not connected' on initial render",
+    /transcribed on this device/,
+    "Must explain local processing without infrastructure jargon",
   )
-  assert.match(
-    html,
-    /Local in-browser speech engine and offline audio processor are active/,
-    "Must explain client-side fallback availability",
-  )
+  assert.doesNotMatch(html, /Backend/i, "Must not expose infrastructure wording to customers")
 })
 
 test("M6 Suite 1: Route #documents mounts active repository layout with stats & toolbar", () => {

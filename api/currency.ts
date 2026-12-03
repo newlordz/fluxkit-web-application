@@ -32,30 +32,75 @@ async function saveSetting(key: string, value: unknown): Promise<void> {
   )
 }
 
+// The operator's ExchangeRate-API key (admin vault row or env) upgrades rate
+// lookups from the anonymous open endpoint; without one the open feed still works.
+async function resolveExchangeRateKey(): Promise<string> {
+  const envKey = process.env.EXCHANGERATE_API_KEY?.trim() || ""
+  if (envKey) return envKey
+
+  try {
+    const rows = await query<{ secret: string | null }>(
+      `select api_key_secret as secret
+         from api_keys
+        where provider = 'exchangerate' and enabled
+        order by priority asc
+        limit 1`,
+    )
+    return rows[0]?.secret?.trim() || ""
+  } catch {
+    return ""
+  }
+}
+
+async function fetchKeyedGhs(signal: AbortSignal): Promise<number | null> {
+  const key = await resolveExchangeRateKey()
+  if (!key) return null
+
+  const res = await fetch(
+    `https://v6.exchangerate-api.com/v6/${encodeURIComponent(key)}/latest/USD`,
+    { signal },
+  )
+  if (!res.ok) return null
+
+  const data = await res.json().catch(() => null)
+  if (data?.result !== "success") return null
+  const ghs = data?.conversion_rates?.GHS
+  return typeof ghs === "number" && ghs > 0 ? ghs : null
+}
+
 async function fetchLiveMarketRate(): Promise<number | null> {
   // Use in-memory cache if fresh
   if (cachedLiveRate && Date.now() - cachedLiveRate.timestamp < CACHE_TTL_MS) {
     return cachedLiveRate.rate
   }
 
-  try {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 4000)
-    const res = await fetch("https://open.er-api.com/v6/latest/USD", {
-      signal: controller.signal,
-    })
-    clearTimeout(timer)
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 4000)
 
-    if (res.ok) {
-      const data = await res.json()
-      const liveGhs = data?.rates?.GHS
-      if (typeof liveGhs === "number" && liveGhs > 0) {
-        const rounded = Math.round(liveGhs * 100) / 100
-        cachedLiveRate = { rate: rounded, timestamp: Date.now() }
-        return rounded
+  try {
+    let liveGhs = await fetchKeyedGhs(controller.signal).catch(() => null)
+
+    if (liveGhs == null) {
+      const res = await fetch("https://open.er-api.com/v6/latest/USD", {
+        signal: controller.signal,
+      })
+
+      if (res.ok) {
+        const data = await res.json()
+        const ghs = data?.rates?.GHS
+        if (typeof ghs === "number" && ghs > 0) liveGhs = ghs
       }
     }
-  } catch {}
+
+    if (typeof liveGhs === "number" && liveGhs > 0) {
+      const rounded = Math.round(liveGhs * 100) / 100
+      cachedLiveRate = { rate: rounded, timestamp: Date.now() }
+      return rounded
+    }
+  } catch {
+  } finally {
+    clearTimeout(timer)
+  }
 
   return null
 }
@@ -300,7 +345,9 @@ export default async function handler(req: any, res: any) {
     res.status?.(405)?.json?.({ error: "Method not allowed" }) ||
       res.end?.(JSON.stringify({ error: "Method not allowed" }))
   } catch (err: any) {
-    res.status?.(500)?.json?.({ error: err?.message || "Internal server error" }) ||
-      res.end?.(JSON.stringify({ error: err?.message || "Internal server error" }))
+    console.error("Currency rate request failed", err)
+    const message = "Currency rates are temporarily unavailable. Please try again."
+    res.status?.(500)?.json?.({ error: message }) ||
+      res.end?.(JSON.stringify({ error: message }))
   }
 }

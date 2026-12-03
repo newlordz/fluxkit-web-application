@@ -15,9 +15,29 @@ export interface CloudApiConfig {
 
   name: string
 
-  provider: "adobe" | "ilovepdf" | "ocrspace" | "tinypng" | "groq" | "google" | "mymemory" | "local" | "custom"
+  provider:
+    | "adobe"
+    | "ilovepdf"
+    | "ocrspace"
+    | "tinypng"
+    | "groq"
+    | "google"
+    | "mymemory"
+    | "mistral"
+    | "deepl"
+    | "cloudinary"
+    | "exchangerate"
+    | "local"
+    | "custom"
 
-  category: "pdf-compression" | "pdf-tools" | "ocr-text" | "image-tools" | "audio-speech" | "ai-text"
+  category:
+    | "pdf-compression"
+    | "pdf-tools"
+    | "ocr-text"
+    | "image-tools"
+    | "audio-speech"
+    | "ai-text"
+    | "finance"
 
   priority: number // 1 = highest priority, 2 = second, etc.
 
@@ -290,6 +310,39 @@ export const DEFAULT_CLOUD_APIS: CloudApiConfig[] = [
     isFreeTier: true,
   },
 
+  {
+    id: "cloudinary-media",
+
+    name: "Cloudinary Media API",
+
+    provider: "cloudinary",
+
+    category: "image-tools",
+
+    priority: 2,
+
+    enabled: true,
+
+    description:
+      "Cloud image hosting and on-the-fly transformations (resize, format, quality). Free plan includes 25 monthly credits of storage, bandwidth, and transformations.",
+
+    dashboardUrl: "https://console.cloudinary.com/settings/api-keys",
+
+    apiKey: "",
+
+    clientSecret: "",
+
+    endpoint: "https://api.cloudinary.com/v1_1",
+
+    monthlyQuota: 25000,
+
+    usedThisMonth: 0,
+
+    status: "active",
+
+    isFreeTier: true,
+  },
+
   // --- 4. AUDIO TRANSCRIPTION & SPEECH ---
 
   {
@@ -379,6 +432,101 @@ export const DEFAULT_CLOUD_APIS: CloudApiConfig[] = [
     endpoint: "https://api.mymemory.translated.net/get",
 
     monthlyQuota: 50000,
+
+    usedThisMonth: 0,
+
+    status: "active",
+
+    isFreeTier: true,
+  },
+
+  {
+    id: "mistral-la-plateforme",
+
+    name: "Mistral La Plateforme",
+
+    provider: "mistral",
+
+    category: "ai-text",
+
+    priority: 3,
+
+    enabled: true,
+
+    description:
+      "Summarization, rewriting, and drafting through Mistral Small and open-weight models. Free experiment tier is rate-limited rather than metered.",
+
+    dashboardUrl: "https://console.mistral.ai/api-keys",
+
+    apiKey: "",
+
+    endpoint: "https://api.mistral.ai/v1",
+
+    monthlyQuota: 1000,
+
+    usedThisMonth: 0,
+
+    status: "active",
+
+    isFreeTier: true,
+  },
+
+  {
+    id: "deepl-free",
+
+    name: "DeepL API Free",
+
+    provider: "deepl",
+
+    category: "ai-text",
+
+    priority: 4,
+
+    enabled: true,
+
+    description:
+      "High-quality document and text translation across 30+ languages. Free plan includes 500,000 characters every month.",
+
+    dashboardUrl: "https://www.deepl.com/your-account/keys",
+
+    apiKey: "",
+
+    endpoint: "https://api-free.deepl.com",
+
+    monthlyQuota: 500000,
+
+    usedThisMonth: 0,
+
+    status: "active",
+
+    isFreeTier: true,
+  },
+
+  // --- 6. CURRENCY & EXCHANGE RATES ---
+
+  {
+    id: "exchangerate-api",
+
+    name: "ExchangeRate-API",
+
+    provider: "exchangerate",
+
+    category: "finance",
+
+    priority: 1,
+
+    enabled: true,
+
+    description:
+      "Daily currency conversion rates used for USD→GHS pricing. Free plan refreshes once a day with unlimited requests.",
+
+    dashboardUrl: "https://app.exchangerate-api.com/dashboard",
+
+    apiKey: "",
+
+    endpoint: "https://v6.exchangerate-api.com/v6",
+
+    monthlyQuota: 100000,
 
     usedThisMonth: 0,
 

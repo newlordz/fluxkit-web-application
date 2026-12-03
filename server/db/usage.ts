@@ -201,6 +201,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       },
     })
   } catch (err: any) {
-    return json(res, 500, { ok: false, error: err?.message || "Could not read provider usage" })
+    console.error("Provider usage read failed", err)
+    return json(res, 500, { ok: false, error: "Could not read provider usage" })
   }
 }

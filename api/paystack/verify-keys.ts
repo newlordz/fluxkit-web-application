@@ -78,15 +78,17 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       await persist("failed", message)
       return json(res, 401, { ok: false, message })
     } catch (fetchErr: any) {
+      console.error("Paystack verification request failed", fetchErr)
       const message =
         fetchErr?.name === "AbortError"
           ? "Paystack API connection timed out after 8s."
-          : `Failed to reach Paystack server: ${fetchErr?.message || "network error"}`
+          : "Could not reach Paystack to verify these keys. Check the connection and try again."
       return json(res, 504, { ok: false, message })
     } finally {
       clearTimeout(timeout)
     }
   } catch (err: any) {
-    return json(res, 500, { ok: false, message: `Failed to reach Paystack server: ${err?.message}` })
+    console.error("Paystack key verification failed", err)
+    return json(res, 500, { ok: false, message: "Paystack key verification is temporarily unavailable." })
   }
 }

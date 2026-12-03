@@ -112,8 +112,10 @@ export default async function handler(req: any, res: any) {
 
     res.status?.(200)?.json?.(payload) || res.end?.(JSON.stringify(payload))
   } catch (err: any) {
-    res.status?.(500)?.json?.({ error: err.message }) ||
-      res.end?.(JSON.stringify({ error: err.message }))
+    console.error("OCR.space request failed", err)
+    const message = "OCR processing is temporarily unavailable. Please try again."
+    res.status?.(500)?.json?.({ error: message }) ||
+      res.end?.(JSON.stringify({ error: message }))
   } finally {
     if (usageId && !succeeded) await completeApiCall(usageId, "error")
   }

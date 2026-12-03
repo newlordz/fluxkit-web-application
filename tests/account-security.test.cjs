@@ -9,7 +9,7 @@ const RESET_SECRET = "account-security-test-reset-secret"
 process.env.PASSWORD_RESET_SECRET = RESET_SECRET
 
 function resetCodeHash(code, salt) {
-  return `hmac-sha256$${require("node:crypto").createHmac("sha256", RESET_SECRET).update(`${salt}:${code}`).digest("hex")}`
+  return `hmac-sha256$${require("node:crypto").createHmac("sha256", RESET_SECRET).update(`password-reset:${salt}:${code}`).digest("hex")}`
 }
 
 function loadModule(relPath, stubs = {}, extraGlobals = {}) {
@@ -561,7 +561,7 @@ test("CORS trusts only this deployment and the product origin", () => {
   assert.equal(deployment.header("access-control-allow-origin"), "https://masterfilepro-git-security.vercel.app")
   const hostile = response()
   db.cors({ headers: { origin: "https://attacker.vercel.app" } }, hostile)
-  assert.equal(hostile.header("access-control-allow-origin"), "null")
+  assert.equal(hostile.header("access-control-allow-origin"), undefined, "disallowed origins get no CORS grant")
   assert.equal(hostile.header("access-control-allow-credentials"), "false")
 })
 

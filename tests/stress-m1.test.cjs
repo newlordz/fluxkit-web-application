@@ -287,7 +287,7 @@ test("M1 Stress: 30 rapid back-and-forth transitions between contrasting subsyst
         assert.match(html, /Summarize Document/)
       } else if (route === "audio-text") {
         assert.match(html, /Audio to Text/)
-        assert.match(html, /Backend not connected/)
+        assert.match(html, /Transcribes in your browser/)
       } else if (route === "unknown-detour") {
         assert.match(html, /404 · A SMALL DETOUR/)
       }
@@ -428,12 +428,12 @@ test("M1 Stress: Contractual assertions for #audio-text and #unknown-route match
   const audioTool = tools.find((t) => t.id === "audio-text")
   assert.ok(audioTool, "audio-text must be present in tools catalog")
   assert.equal(audioTool.category, "Audio tools", "audio-text category must be 'Audio tools'")
-  assert.equal(audioTool.integrationRequired, true, "audio-text integrationRequired must be true")
+  assert.equal(audioTool.available, true, "audio-text must be a live local-first tool")
 
   session.mockLocation.hash = "#audio-text"
   const audioHtml = renderToStaticMarkup(React.createElement(App))
 
   assert.ok(audioHtml.length > 500, "audio-text route must render active shell")
-  assert.match(audioHtml, /Backend not connected/, "Must match /Backend not connected/ per workspace.test.cjs line 129")
+  assert.match(audioHtml, /Transcribes in your browser/, "Must show the local transcription status per workspace.test.cjs line 129")
   assert.match(audioHtml, /Audio to Text/, "Must display tool name")
 })

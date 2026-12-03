@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http"
 import { cors, json, queryAuthoritative, readBody } from "../_lib/db.ts"
-import { applyNewPassword, changePasswordWithCurrent, createSession, currentUser, setInitialGooglePassword } from "../_lib/auth.ts"
+import { applyNewPassword, changePasswordWithCurrent, createSession, currentUser, setInitialGooglePassword, verifyCurrentPassword } from "../_lib/auth.ts"
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   cors(req, res)
@@ -32,10 +32,11 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       id: string
       email: string
       provider: string | null
+      role: string
       has_password: boolean
       must_reset_password: boolean
     }>(
-      `select id, email, provider, (password_hash is not null) as has_password, must_reset_password
+      `select id, email, provider, role, (password_hash is not null) as has_password, must_reset_password
          from users where id = $1 or lower(email) = lower($1)`,
       [targetId],
     )
@@ -48,6 +49,15 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       rootEmail === "admin@fluxkit.com"
     if (!self && rootTarget) {
       return json(res, 403, { ok: false, error: "Only the root administrator can change this account's password." })
+    }
+
+    // Resetting a peer administrator's password requires the actor's own password,
+    // so a stolen admin session cannot silently take over another admin account.
+    if (!self && row.role === "admin" && !(await verifyCurrentPassword(actor.id, currentPassword))) {
+      return json(res, 401, {
+        ok: false,
+        error: "Enter your current password to change another administrator's password.",
+      })
     }
 
     const settingInitialGooglePassword =

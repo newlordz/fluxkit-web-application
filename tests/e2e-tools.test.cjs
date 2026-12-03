@@ -239,7 +239,7 @@ for (const tool of allTools) {
 
     // Must render interactive elements (forms, dropzones, inputs, or workspace panels)
     if (tool.id === "audio-text") {
-      assert.match(html, /Backend not connected|Transcribe audio|Upload audio file/i)
+      assert.match(html, /Transcribes in your browser|Choose a recording|Record Mic/i)
     } else if (tool.id === "activity") {
       assert.match(html, /Recent activity|Your latest work/i)
     } else if (tool.id === "export-pdf") {

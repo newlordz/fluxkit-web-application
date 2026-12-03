@@ -165,13 +165,14 @@ export async function handleCustomDispatch(req: any, res: any) {
     // Out-of-credits and rate limits are forwarded as-is so the pool can mark the
     // row exhausted instead of retrying a key that has nothing left.
     const providerStatus = err instanceof ProviderHttpError ? err.status : 0
-    send(res, providerStatus === 402 || providerStatus === 429 ? providerStatus : 502, {
+    const quota = providerStatus === 402 || providerStatus === 429
+    if (!(err instanceof ProviderHttpError)) console.error("Custom provider dispatch failed", err)
+    send(res, quota ? providerStatus : 502, {
       ok: false,
-      code:
-        providerStatus === 402 || providerStatus === 429
-          ? "quota_exhausted"
-          : "provider_error",
-      error: err?.message || "The connected provider could not finish this file.",
+      code: quota ? "quota_exhausted" : "provider_error",
+      error: quota
+        ? "This provider is out of credits or rate-limiting requests. The built-in engine will handle your file instead."
+        : "The connected provider could not finish this file. The built-in engine still works.",
     })
   } finally {
     if (usageId && !succeeded) {

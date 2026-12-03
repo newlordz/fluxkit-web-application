@@ -127,6 +127,191 @@ export interface ExtractedPdfPageResult {
   fullText: string
 
   headings: string[]
+
+  width?: number
+
+  height?: number
+
+  layoutLines?: {
+    text: string
+    x: number
+    y: number
+    fontSize: number
+    isBold: boolean
+    isItalic: boolean
+    fontFamily: string
+    isHeading: boolean
+    pageWidth: number
+  }[]
+}
+
+export interface PdfJsExtractOptions {
+  /** Resolve real font weights from the PDF font dictionaries (subset font names hide them). */
+  detectBold?: boolean
+}
+
+/**
+ * Maps a PDF font dictionary BaseFont to the closest Word family. PDF.js only
+ * exposes generic families ("sans-serif"), and standard-14 fonts like Helvetica
+ * are rarely installed, so names are normalized to metric-compatible families.
+ */
+
+function normalizePdfFontFamily(baseFont: string): string {
+  const raw = baseFont.replace(/^[A-Z]{6}\+/, "").trim()
+
+  const name = raw.toLowerCase()
+
+  if (!name) return ""
+
+  if (/symbol/.test(name)) return "Symbol"
+
+  if (/dingbat|zapf/.test(name)) return "Zapf Dingbats"
+
+  if (/courier|mono/.test(name)) return "Courier New"
+
+  // Times/Georgia/Garamond and other serif families map to the ubiquitous
+  // Times New Roman, which is metric-compatible with Times-Roman.
+
+  if (/times|serif|garamond|georgia|cambria|minion|palatino/.test(name)) {
+    return "Times New Roman"
+  }
+
+  if (/helvetica|arial|sans|calibri|verdana|tahoma|segoe|futura|gill/.test(name)) {
+    return "Arial"
+  }
+
+  // Embedded custom fonts keep their real family name (minus subset prefix and
+  // style suffix) so Word can use it when installed.
+
+  return raw.split(/[-,]/)[0] || ""
+}
+
+interface PdfFontInfo {
+  bold: boolean
+
+  family: string
+}
+
+/**
+ * Maps PDF.js font resource ids (`g_d0_fN`) to weight and family by reading the
+ * page's font dictionaries. PDF.js numbers fonts in content first-use order,
+ * which the decoded content stream lets us reproduce.
+ */
+
+async function loadPdfFontInfo(
+  bytes: Uint8Array | ArrayBuffer,
+): Promise<Map<number, PdfFontInfo>[] | null> {
+  try {
+    const pdfLib: any = await import("pdf-lib")
+
+    const { PDFDocument, PDFName, PDFDict, PDFArray, decodePDFRawStream } = pdfLib
+
+    const doc = await PDFDocument.load(bytes, { ignoreEncryption: true })
+
+    const decoder = new TextDecoder("windows-1252")
+
+    const result: Map<number, PdfFontInfo>[] = []
+
+    for (const page of doc.getPages()) {
+      const pageFonts = new Map<number, PdfFontInfo>()
+
+      const keyToFont = new Map<string, PdfFontInfo & { refKey: string }>()
+
+      try {
+        const resources = page.node.Resources()
+
+        const fontDict = resources?.lookup(PDFName.of("Font"), PDFDict)
+
+        if (fontDict) {
+          for (const [key, ref] of fontDict.entries()) {
+            const font = doc.context.lookup(ref, PDFDict)
+
+            if (!font) continue
+
+            const baseFont = String(font.get(PDFName.of("BaseFont")) || "")
+
+            let bold = /bold|black|heavy|semibold|demi/i.test(baseFont)
+
+            const descriptorRef = font.get(PDFName.of("FontDescriptor"))
+
+            if (descriptorRef) {
+              const descriptor = doc.context.lookup(descriptorRef, PDFDict)
+
+              const flags = descriptor
+                ? Number(descriptor.get(PDFName.of("Flags")) || 0)
+                : 0
+
+              if ((flags & (1 << 18)) !== 0) bold = true
+            }
+
+            const keyName = key.asString().replace(/^\//, "")
+
+            keyToFont.set(keyName, {
+              bold,
+              family: normalizePdfFontFamily(baseFont),
+              refKey: ref?.toString?.() || keyName,
+            })
+          }
+        }
+      } catch {
+        // Resource lookup failed; fall back to name heuristics per span
+      }
+
+      let contentText = ""
+
+      try {
+        const contents = page.node.Contents()
+
+        const streams =
+          contents instanceof PDFArray
+            ? contents.asArray().map((ref: any) => doc.context.lookup(ref))
+            : [doc.context.lookup(contents)]
+
+        for (const stream of streams) {
+          try {
+            contentText += decoder.decode(decodePDFRawStream(stream).decode())
+          } catch {
+            // Skip streams that cannot be decoded; other streams still contribute
+          }
+        }
+      } catch {
+        // Page has no readable content stream
+      }
+
+      const usedOrder: string[] = []
+
+      for (const match of contentText.matchAll(
+        /\/([^\s/<>\[\]()]+)\s+[-\d.]+\s+Tf/g,
+      )) {
+        if (!usedOrder.includes(match[1])) usedOrder.push(match[1])
+      }
+
+      let fontId = 1
+
+      const refToId = new Map<string, number>()
+
+      for (const key of usedOrder) {
+        const entry = keyToFont.get(key)
+
+        if (!entry) continue
+
+        // PDF.js reuses one id for every alias that shares the same font object.
+        if (!refToId.has(entry.refKey)) {
+          refToId.set(entry.refKey, fontId)
+
+          pageFonts.set(fontId, { bold: entry.bold, family: entry.family })
+
+          fontId++
+        }
+      }
+
+      result.push(pageFonts)
+    }
+
+    return result
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -136,6 +321,8 @@ export interface ExtractedPdfPageResult {
 
 export async function extractTextWithPdfJs(
   bytes: Uint8Array | ArrayBuffer,
+
+  options: PdfJsExtractOptions = {},
 ): Promise<ExtractedPdfPageResult[] | null> {
   try {
     const pdfjs = await getPdfJsLibrary()
@@ -149,6 +336,10 @@ export async function extractTextWithPdfJs(
             bytes.byteOffset + bytes.byteLength,
           )
         : bytes
+
+    const fontInfoByPage = options.detectBold
+      ? await loadPdfFontInfo(arrayBuffer as ArrayBuffer)
+      : null
 
     const task = pdfjs.getDocument({
       data: arrayBuffer,
@@ -171,6 +362,12 @@ export async function extractTextWithPdfJs(
     for (let pNum = 1; pNum <= numPages; pNum++) {
       const page = await doc.getPage(pNum)
 
+      const pageFonts = fontInfoByPage?.[pNum - 1]
+
+      const viewport = page.getViewport({ scale: 1 })
+      const pageWidth = viewport.width
+      const pageHeight = viewport.height
+
       const textContent = await page.getTextContent({
         normalizeWhitespace: true,
       })
@@ -183,7 +380,10 @@ export async function extractTextWithPdfJs(
         text: string
         fontSize: number
         isBold: boolean
+        isItalic: boolean
+        fontFamily: string
         x: number
+        y: number
       }[]>()
 
       for (const item of items) {
@@ -207,11 +407,33 @@ export async function extractTextWithPdfJs(
 
         const fontName = (item.fontName || "").toLowerCase()
 
-        const isBold =
+        const fontIdMatch = /_f(\d+)$/.exec(fontName)
+
+        const fontId = fontIdMatch ? Number(fontIdMatch[1]) : 0
+
+        const nameSaysBold =
           fontName.includes("bold") ||
           fontName.includes("black") ||
           fontName.includes("heavy") ||
           fontName.includes("medium")
+
+        const fontInfo = fontId > 0 ? pageFonts?.get(fontId) : undefined
+
+        const isBold = !!fontInfo?.bold || nameSaysBold
+
+        const isItalic = fontName.includes("italic") || fontName.includes("oblique")
+
+        const genericFamily = textContent.styles?.[item.fontName]?.fontFamily
+
+        const fontFamily =
+          fontInfo?.family ||
+          (genericFamily === "serif"
+            ? "Times New Roman"
+            : genericFamily === "monospace"
+              ? "Courier New"
+              : genericFamily && genericFamily !== "sans-serif"
+                ? genericFamily
+                : "Arial")
 
         // Find existing close line bucket (within 4 points)
 
@@ -231,7 +453,7 @@ export async function extractTextWithPdfJs(
           lineMap.set(bucketKey, [])
         }
 
-        lineMap.get(bucketKey)!.push({ text: cleanStr, fontSize, isBold, x })
+        lineMap.get(bucketKey)!.push({ text: cleanStr, fontSize, isBold, isItalic, fontFamily, x, y })
       }
 
       // Sort lines by Y descending (top to bottom of page)
@@ -241,6 +463,8 @@ export async function extractTextWithPdfJs(
       const pageLines: string[] = []
 
       const headings: string[] = []
+
+      const layoutLines: NonNullable<ExtractedPdfPageResult["layoutLines"]> = []
 
       for (const y of sortedY) {
         const lineItems = lineMap.get(y)!
@@ -259,14 +483,23 @@ export async function extractTextWithPdfJs(
 
           const maxFontSize = Math.max(...lineItems.map((it) => it.fontSize))
 
-          const hasBold = lineItems.some((it) => it.isBold)
+          const isHeading =
+            maxFontSize >= 15 && lineText.length < 80 && !lineText.endsWith(".")
 
-          if (
-            (maxFontSize >= 15 || hasBold) &&
-            lineText.length < 80 &&
-            !lineText.endsWith(".")
-          ) {
-            headings.push(lineText)
+          if (isHeading) headings.push(lineText)
+
+          for (const item of lineItems) {
+            layoutLines.push({
+              text: item.text,
+              x: item.x,
+              y: item.y,
+              fontSize: item.fontSize,
+              isBold: item.isBold,
+              isItalic: item.isItalic,
+              fontFamily: item.fontFamily,
+              isHeading,
+              pageWidth,
+            })
           }
         }
       }
@@ -279,6 +512,12 @@ export async function extractTextWithPdfJs(
         fullText: pageLines.join("\n"),
 
         headings,
+
+        width: pageWidth,
+
+        height: pageHeight,
+
+        layoutLines,
       })
     }
 

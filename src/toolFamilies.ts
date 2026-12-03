@@ -124,6 +124,17 @@ export function familyHeadId(toolId: string): string | undefined {
   return FAMILY_BY_MEMBER.get(toolId)?.members[0]
 }
 
+/**
+ * True when both tools sit on the same merged card. Those switches replace the
+ * current history entry instead of pushing a new one, so the browser's Back
+ * button leaves the card entirely rather than stepping through every tab.
+ */
+export function isSameFamilySwitch(fromId: string, toId: string): boolean {
+  const from = FAMILY_BY_MEMBER.get(fromId)
+  if (!from) return false
+  return FAMILY_BY_MEMBER.get(toId)?.id === from.id
+}
+
 /** Members other than the head are hidden from the catalog grid only. */
 export function isFamilyTail(toolId: string): boolean {
   const family = FAMILY_BY_MEMBER.get(toolId)

@@ -90,6 +90,10 @@
       "destination": "/api/db?action=insights"
     },
     {
+      "source": "/api/db/letters",
+      "destination": "/api/db?action=letters"
+    },
+    {
       "source": "/api/db/status",
       "destination": "/api/db?action=status"
     },
@@ -104,6 +108,10 @@
     {
       "source": "/api/db/users",
       "destination": "/api/db?action=users"
+    },
+    {
+      "source": "/api/db/esign",
+      "destination": "/api/db?action=esign"
     },
     {
       "source": "/api/adobe-pdf/(.*)",
@@ -139,6 +147,27 @@
     }
   ],
   "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        {
+          "key": "X-Frame-Options",
+          "value": "DENY"
+        },
+        {
+          "key": "X-Content-Type-Options",
+          "value": "nosniff"
+        },
+        {
+          "key": "Referrer-Policy",
+          "value": "strict-origin-when-cross-origin"
+        },
+        {
+          "key": "Content-Security-Policy",
+          "value": "frame-ancestors 'none'"
+        }
+      ]
+    },
     {
       "source": "/api/(.*)",
       "headers": [

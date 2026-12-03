@@ -155,6 +155,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
     return json(res, 405, { ok: false, error: "Method not allowed" })
   } catch (err: any) {
-    return json(res, 500, { ok: false, error: err?.message || "Internal server error" })
+    console.error("API vault request failed", err)
+    return json(res, 500, { ok: false, error: "Internal server error" })
   }
 }

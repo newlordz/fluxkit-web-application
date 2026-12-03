@@ -43,6 +43,14 @@ import { getCurrentUser, type UserAccount } from "./authService"
 import { getToolPaymentStatus } from "./adminService"
 import { fetchVisitorLog, pushVisitorLogChanges, readVisitorLogCache, writeVisitorLogCache } from "./visitorService"
 
+const CSV_FORMULA_PREFIX = /^[=+\-@\t\r]/
+
+function escapeCsvField(value: unknown): string {
+  const text = value == null ? "" : String(value)
+  const safe = CSV_FORMULA_PREFIX.test(text) ? `'${text}` : text
+  return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe
+}
+
 export type BadgeFormat = "cr80" | "clip" | "mobile" | "a4"
 
 export type AccessTier = "general" | "vip" | "contractor" | "interview" | "restricted"
@@ -1205,30 +1213,30 @@ export default function VisitorPassStudio({
     ]
 
     const rows = visitorLog.map((r) => [
-      `"${r.id}"`,
-      `"${r.fullName.replace(/"/g, '""')}"`,
-      `"${r.organization.replace(/"/g, '""')}"`,
-      `"${r.email}"`,
-      `"${r.phone}"`,
-      `"${r.vehiclePlate}"`,
-      `"${r.hostName.replace(/"/g, '""')}"`,
-      `"${r.hostDepartment.replace(/"/g, '""')}"`,
-      `"${(r.facilityLocation || "").replace(/"/g, '""')}"`,
-      `"${r.location.replace(/"/g, '""')}"`,
-      `"${TIER_CONFIG[r.tier]?.label || r.tier}"`,
-      `"${r.visitDate}"`,
-      `"${r.timeIn} - ${r.timeOut}"`,
-      `"${r.actualCheckIn || ""}"`,
-      `"${r.actualCheckOut || ""}"`,
+      r.id,
+      r.fullName,
+      r.organization,
+      r.email,
+      r.phone,
+      r.vehiclePlate,
+      r.hostName,
+      r.hostDepartment,
+      r.facilityLocation || "",
+      r.location,
+      TIER_CONFIG[r.tier]?.label || r.tier,
+      r.visitDate,
+      `${r.timeIn} - ${r.timeOut}`,
+      r.actualCheckIn || "",
+      r.actualCheckOut || "",
       r.wifiGranted ? "YES" : "NO",
       r.ndaAccepted ? "YES" : "NO",
-      `"${r.status}"`,
-      `"${r.securityToken}"`,
+      r.status,
+      r.securityToken,
     ])
 
     const csvContent = [
       headers.join(","),
-      ...rows.map((row) => row.join(",")),
+      ...rows.map((row) => row.map(escapeCsvField).join(",")),
     ].join("\r\n")
 
     const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" })

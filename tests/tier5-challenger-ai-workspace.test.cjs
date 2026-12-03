@@ -925,7 +925,7 @@ test("Tier 5 Route Invariants: AI text, QR, audio, and workspace routes render c
 
       if (hash === "audio-text") {
         // Contractual regression invariant for #audio-text on initial mount
-        assert.match(html, /Backend not connected/, "Route #audio-text must display verbatim 'Backend not connected' banner")
+        assert.match(html, /Transcribes in your browser/, "Route #audio-text must show the local transcription status")
       }
     })
   }

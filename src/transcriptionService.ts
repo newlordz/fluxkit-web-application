@@ -7,7 +7,7 @@ import type {
 
 function endpoint(path: string) {
   if (!apiBaseUrl?.trim())
-    throw new Error("Backend not connected. No audio has been uploaded.")
+    throw new Error("Transcription isn't available right now. No audio has been uploaded.")
   return `${apiBaseUrl.replace(/\/$/, "")}/transcription${path}`
 }
 const record = (value: unknown): value is Record<string, unknown> =>
@@ -21,7 +21,7 @@ export async function getTranscriptionCapabilities(
   })
   if (!response.ok)
     throw new Error(
-      "Cannot connect to the transcription backend. Check configuration or retry.",
+      "Could not reach the transcription service. Check your connection and retry.",
     )
   const data: unknown = await response.json()
   if (
@@ -64,7 +64,7 @@ export async function getTranscriptionCapabilities(
     !data.usageLimits.trim()
   )
     throw new Error(
-      "Backend capabilities are incomplete. Supported formats and limits could not be confirmed.",
+      "The transcription service did not report its supported formats. Please retry.",
     )
   return data as unknown as TranscriptionCapabilities
 }
@@ -77,7 +77,7 @@ function parseJob(data: unknown): TranscriptionJob {
       String(data.status),
     )
   ) {
-    throw new Error("The backend returned an invalid job response.")
+    throw new Error("The transcription service returned an unexpected response.")
   }
   if (
     data.status === "completed" &&
@@ -90,7 +90,7 @@ function parseJob(data: unknown): TranscriptionJob {
     )
   }
   if (data.error !== undefined && typeof data.error !== "string")
-    throw new Error("Invalid backend error response.")
+    throw new Error("The transcription service returned an error that could not be read.")
   return data as unknown as TranscriptionJob
 }
 export function uploadTranscription(
@@ -115,9 +115,9 @@ export function uploadTranscription(
         if (xhr.status < 200 || xhr.status >= 300)
           throw new Error(
             xhr.status === 413
-              ? "The backend rejected this file as too large."
+              ? "This recording is too large to transcribe."
               : xhr.status === 415
-                ? "The backend does not support this audio format."
+                ? "This audio format isn't supported."
                 : xhr.status === 429
                   ? "The transcription usage limit was reached. Try again later."
                   : "Audio upload failed. Please retry.",

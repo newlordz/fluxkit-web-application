@@ -226,10 +226,11 @@ export function cors(req: IncomingMessage, res: ServerResponse) {
     allowedOrigins.add(origin)
   }
   res.setHeader("Vary", "Origin")
-  res.setHeader(
-    "Access-Control-Allow-Origin",
-    typeof origin === "string" && allowedOrigins.has(origin) ? origin : "null",
-  )
+  // Origins outside the allowlist get no CORS grant at all. Echoing the literal
+  // "null" origin used to make opaque origins look permitted to browsers.
+  if (typeof origin === "string" && allowedOrigins.has(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin)
+  }
 }
 
 export function json(res: ServerResponse, status: number, payload: unknown) {
@@ -261,6 +262,5 @@ export async function readBody(req: IncomingMessage, maxBytes = 1024 * 1024): Pr
 // Third-party credentials must never leave the server, not even masked in full.
 export function redactSecret(value: string | null | undefined): string | null {
   if (!value) return null
-  if (value.length <= 8) return "••••"
-  return value.slice(0, 3) + "••••" + value.slice(-4)
+  return "••••••••"
 }

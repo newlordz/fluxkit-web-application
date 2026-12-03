@@ -245,7 +245,7 @@ export default function AudioToText({
         )
       ) {
         setError(
-          "Unsupported format. Choose one of the backend-confirmed formats listed above.",
+          "Unsupported format. Choose one of the supported formats listed above.",
         )
         return
       }
@@ -253,9 +253,7 @@ export default function AudioToText({
       !next.type.startsWith("audio/") &&
       !/\.(mp3|wav|m4a|ogg|webm|flac|aac)$/i.test(next.name)
     ) {
-      setError(
-        "Choose a file your browser recognizes as audio. Service-supported formats are not confirmed yet.",
-      )
+      setError("Choose a file your browser recognizes as audio.")
       return
     }
     if (
@@ -708,21 +706,20 @@ export default function AudioToText({
         make it your own.
       </p>
 
-      {/* Connection panel: Preserves verbatim 'Backend not connected' for test compliance */}
       <div className="audio-connection panel" role="status">
         <Info size={19} />
         <div>
           <strong>
             {connecting
-              ? "Checking backend capabilities…"
+              ? "Checking transcription options…"
               : capabilities
-                ? "Transcription backend connected"
-                : "Backend not connected"}
+                ? "Cloud transcription connected"
+                : "Transcribes in your browser"}
           </strong>
           <p>
             {capabilities
-              ? "Audio is sent to your configured backend only when you start transcription."
-              : "Backend not connected. Local in-browser speech engine and offline audio processor are active."}
+              ? "Audio is only sent for transcription when you start it."
+              : "Your recording is transcribed on this device. Nothing is uploaded or stored elsewhere."}
           </p>
           {connectionError && <p>{connectionError}</p>}
         </div>
@@ -758,7 +755,7 @@ export default function AudioToText({
                   {capabilities.maxDurationSeconds
                     ? ` · ${Math.round((capabilities.maxDurationSeconds / 60) * 10) / 10} minutes`
                     : " · No duration limit reported"}
-                  . The backend validates duration and audio content.
+                  . Duration and audio content are checked before transcription.
                 </p>
               </>
             ) : (
@@ -910,7 +907,7 @@ export default function AudioToText({
                   {status === "uploading"
                     ? `${progress}% uploaded`
                     : jobId
-                      ? "Submitted to backend"
+                      ? "Uploaded for transcription"
                       : "Loaded for local processing"}
                 </small>
               </span>
@@ -1138,7 +1135,6 @@ export default function AudioToText({
             </div>
           )}
 
-          {/* Primary Action Button: Preserves verbatim 'Backend not connected' when file is not selected */}
           <button
             className="primary"
             disabled={
@@ -1156,7 +1152,7 @@ export default function AudioToText({
             {busy
               ? `${labels[status]}…`
               : !file && !capabilities
-                ? "Backend not connected"
+                ? "Add a recording to start"
                 : status === "failed"
                   ? jobId
                     ? "Retry status check"
@@ -1269,9 +1265,8 @@ export default function AudioToText({
                   ? "Your transcript is being generated client-side from the audio recording."
                   : "A successful transcription will appear here. No sample or generated text is shown."}
               </p>
-              {/* Preserves verbatim 'Backend not connected' invariant on initial render */}
               <span className="audio-empty-tag">
-                {capabilities ? "No transcript yet" : "Backend not connected"}
+                {capabilities ? "No transcript yet" : "Nothing transcribed yet"}
               </span>
             </div>
           )}

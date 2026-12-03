@@ -826,7 +826,7 @@ test("M6 Stress 6.1: Rapid route cycling across all 4 M6 routes (40 cycles)", ()
     )
 
     if (route === "audio-text") {
-      assert.match(html, /Backend not connected/)
+      assert.match(html, /Transcribes in your browser/)
       assert.match(html, /Audio to Text/)
     } else if (route === "documents") {
       assert.match(html, /My Documents/i)

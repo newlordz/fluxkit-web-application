@@ -32,7 +32,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     }
     // Without a working mailbox the account could never be verified, so sign-up
     // fails closed instead of creating a record that is locked out of the cloud.
-    if (!verificationMailConfigured()) {
+    if (!(await verificationMailConfigured())) {
       return json(res, 503, {
         ok: false,
         error: "Sign-up is temporarily unavailable. Please try again shortly.",

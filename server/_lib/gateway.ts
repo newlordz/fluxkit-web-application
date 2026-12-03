@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http"
-import { requireActiveUser, type AuthUser } from "./auth.ts"
+import { consumeAuthRateLimit, requireActiveUser, type AuthUser } from "./auth.ts"
 import { json, queryAuthoritative, readBody } from "./db.ts"
 import { isProviderOutOfQuota } from "./providers.ts"
 
@@ -85,6 +85,27 @@ export async function requirePaidAccess(
       code: "email_verification_required",
     })
     return null
+  }
+
+  // Cloud routes spend provider quota the operator pays for, so a signed-in
+  // account cannot burst through them even inside its monthly allowance.
+  if (typeof consumeAuthRateLimit === "function") {
+    try {
+      const burst = await consumeAuthRateLimit(req, `cloud:${provider}`, 60, 600, user.id)
+      if (!burst.allowed) {
+        json(res, 429, {
+          ok: false,
+          error: `Too many cloud requests. Try again in ${burst.retryAfterSeconds} seconds, or use the built-in engine.`,
+          code: "rate_limited",
+          retryAfterSeconds: burst.retryAfterSeconds,
+        })
+        return null
+      }
+    } catch (error) {
+      // The limiter shares the authoritative database with the session check, so a
+      // failure here is transient; do not block paid work because of it.
+      console.warn("Cloud rate limit check failed; allowing request", error)
+    }
   }
 
   if (toolId && !(await requireToolAccess(user, res, toolId))) return null

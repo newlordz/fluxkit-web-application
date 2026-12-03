@@ -35,6 +35,14 @@ export default defineConfig(({ mode }) => {
       "process.env.VITE_GOOGLE_CLIENT_ID": JSON.stringify(
         localEnv.VITE_GOOGLE_CLIENT_ID || process.env.VITE_GOOGLE_CLIENT_ID || "",
       ),
+      // Vite does not expose process.env to the browser, so without this define
+      // the opt-out flag never reaches the bundle and collection cannot be
+      // disabled. Default on; only the exact value "false" turns it off.
+      __PRODUCT_INSIGHTS_ENABLED__: JSON.stringify(
+        (localEnv.VITE_ENABLE_PRODUCT_INSIGHTS ??
+          process.env.VITE_ENABLE_PRODUCT_INSIGHTS ??
+          "true") !== "false",
+      ),
     },
     build: {
       sourcemap: emitSourcemaps ? true : false,

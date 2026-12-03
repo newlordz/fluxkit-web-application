@@ -10,7 +10,7 @@ const VERIFICATION_SECRET = "email-verification-test-secret"
 process.env.EMAIL_VERIFICATION_SECRET = VERIFICATION_SECRET
 
 function verificationHash(code, salt) {
-  const digest = crypto.createHmac("sha256", VERIFICATION_SECRET).update(`${salt}:${code}`).digest("hex")
+  const digest = crypto.createHmac("sha256", VERIFICATION_SECRET).update(`email-verification:${salt}:${code}`).digest("hex")
   return `hmac-sha256$${digest}`
 }
 

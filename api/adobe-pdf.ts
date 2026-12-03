@@ -67,8 +67,10 @@ export default async function handler(req: any, res: any) {
           )
       }
     } catch (err: any) {
-      res.status?.(500)?.json?.({ ok: false, error: err.message }) ||
-        res.end?.(JSON.stringify({ ok: false, error: err.message }))
+      console.error("Adobe status check failed", err)
+      const message = "Adobe credential check is temporarily unavailable."
+      res.status?.(500)?.json?.({ ok: false, error: message }) ||
+        res.end?.(JSON.stringify({ ok: false, error: message }))
     }
     return
   }
@@ -270,8 +272,10 @@ export default async function handler(req: any, res: any) {
     res.status?.(200)?.json?.(responsePayload) ||
       res.end?.(JSON.stringify(responsePayload))
   } catch (err: any) {
-    res.status?.(500)?.json?.({ error: err.message }) ||
-      res.end?.(JSON.stringify({ error: err.message }))
+    console.error("Adobe conversion failed", err)
+    const message = "Adobe processing failed. Try again or use the built-in engine."
+    res.status?.(500)?.json?.({ error: message }) ||
+      res.end?.(JSON.stringify({ error: message }))
   } finally {
     if (usageId && !succeeded) await completeApiCall(usageId, "error")
   }

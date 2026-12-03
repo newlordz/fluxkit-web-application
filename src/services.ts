@@ -8,6 +8,16 @@ import {
   rgb,
 } from "pdf-lib"
 
+// A cell that starts with =, +, -, @, tab or CR runs as a formula when the
+// export is opened in a spreadsheet, so prefix it before RFC 4180 quoting.
+const CSV_FORMULA_PREFIX = /^[=+\-@\t\r]/
+
+function escapeCsvField(value: unknown): string {
+  const text = value == null ? "" : String(value)
+  const safe = CSV_FORMULA_PREFIX.test(text) ? `'${text}` : text
+  return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe
+}
+
 // Guard PDFDocument.prototype.updateInfoDict so custom Producer and Creator are preserved
 
 const pdfDocProto = PDFDocument.prototype as any
@@ -5209,13 +5219,31 @@ export async function pdfToWord(
     fullText: string
 
     headings?: string[]
+
+    width?: number
+
+    height?: number
+
+    layoutLines?: {
+      text: string
+      x: number
+      y: number
+      fontSize: number
+      isBold: boolean
+      isItalic: boolean
+      fontFamily: string
+      isHeading: boolean
+      pageWidth: number
+    }[]
   }> = []
 
   try {
     const engine = await getPdfEngine()
 
     if (engine && typeof engine.extractTextWithPdfJs === "function") {
-      const pdfJsPages = await engine.extractTextWithPdfJs(bytes)
+      const pdfJsPages = await engine.extractTextWithPdfJs(bytes, {
+        detectBold: format === "docx" && layout === "standard",
+      })
 
       if (
         pdfJsPages &&
@@ -5374,6 +5402,14 @@ export async function pdfToWord(
 
   let docBodyXml = ""
 
+  const preserveLayout = layout === "standard" && pages.every((page) => page.layoutLines?.length)
+  const firstPage = pages[0]
+  const pageWidthTwips = firstPage?.width ? Math.round(firstPage.width * 20) : 12240
+  const pageHeightTwips = firstPage?.height ? Math.round(firstPage.height * 20) : 15840
+  const pageLayoutXml = preserveLayout
+    ? `<w:pgSz w:w="${pageWidthTwips}" w:h="${pageHeightTwips}"/><w:pgMar w:top="0" w:right="0" w:bottom="0" w:left="0"/>`
+    : '<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>'
+
   pages.forEach((page, pageIdx) => {
     ensureNotCancelled(options?.signal)
 
@@ -5419,6 +5455,39 @@ export async function pdfToWord(
     // Render text paragraphs
 
     if (!pageImg || !isWatermarkOnly) {
+      if (preserveLayout && page.layoutLines?.length) {
+        let previousTopTwips = 0
+        let previousLineHeight = 0
+        page.layoutLines.forEach((line, lineIdx) => {
+          const fontSize = Math.max(1, Math.min(144, line.fontSize))
+          const yTwips = Math.max(0, Math.round((page.height! - line.y) * 20))
+          const lineHeight = Math.max(1, Math.round(fontSize * 20 * 1.2))
+          // Word places the baseline near the bottom of an exact-height line box;
+          // subtract that inset so the glyph baseline lands on the PDF baseline.
+          const baselineInset = Math.max(0, Math.round((lineHeight / 20 - fontSize * 0.247) * 20))
+          const topTwips = Math.max(0, yTwips - baselineInset)
+          let spacingBefore = Math.max(0, topTwips - previousTopTwips - previousLineHeight)
+          if (lineIdx === 0 && pageIdx > 0) {
+            // Spacing before is suppressed at the top of a page, so reserve the
+            // offset above the first line with an exact-height spacer paragraph.
+            docBodyXml += `<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="${topTwips}" w:lineRule="exact"/></w:pPr></w:p>`
+            spacingBefore = 0
+          }
+          previousTopTwips = topTwips
+          previousLineHeight = lineHeight
+          const safeText = escapeXml(line.text)
+          const xTwips = Math.max(0, Math.round(line.x * 20))
+          // Absolute X indents already reproduce centered headings, so centering
+          // here would offset them twice.
+          const alignment = "left"
+          const bold = line.isBold ? "<w:b/>" : ""
+          const italic = line.isItalic ? "<w:i/>" : ""
+          const fontFamily = escapeXml(line.fontFamily || "Arial")
+          docBodyXml += `<w:p><w:pPr><w:spacing w:before="${spacingBefore}" w:after="0" w:line="${lineHeight}" w:lineRule="exact"/><w:ind w:left="${xTwips}"/><w:jc w:val="${alignment}"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="${fontFamily}" w:hAnsi="${fontFamily}"/>${bold}${italic}<w:sz w:val="${Math.round(fontSize * 2)}"/></w:rPr><w:t>${safeText}</w:t></w:r></w:p>`
+        })
+        return
+      }
+
       lines.forEach((line, lineIdx) => {
         const trimmed = line.trim()
 
@@ -5505,8 +5574,7 @@ export async function pdfToWord(
   <w:body>
     ${docBodyXml}
     <w:sectPr>
-      <w:pgSz w:w="12240" w:h="15840"/>
-      <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+      ${pageLayoutXml}
     </w:sectPr>
   </w:body>
 </w:document>`
@@ -6352,11 +6420,7 @@ export async function pdfToExcel(
       "\uFEFF" +
       rows
 
-        .map((r) =>
-          r.map((c) =>
-            /[",\n\r]/.test(c) ? `"${c.replace(/"/g, '""')}"` : c,
-          ).join(","),
-        )
+        .map((r) => r.map(escapeCsvField).join(","))
 
         .join("\r\n")
 
@@ -9853,6 +9917,9 @@ export function buildVCardPayload(input: VCardInput): string {
       .replace(/\r?\n/g, "\\n")
       .replace(/;/g, "\\;")
       .replace(/,/g, "\\,")
+  // Single-value properties cannot carry escaped newlines; drop CR/LF instead so
+  // a pasted value cannot terminate the property and inject a new vCard line.
+  const oneLine = (v: string) => v.replace(/[\r\n]+/g, " ").trim()
 
   const lines = [
     "BEGIN:VCARD",
@@ -9862,10 +9929,10 @@ export function buildVCardPayload(input: VCardInput): string {
   ]
   if (input.organization?.trim()) lines.push(`ORG:${esc(input.organization.trim())}`)
   if (input.title?.trim()) lines.push(`TITLE:${esc(input.title.trim())}`)
-  if (input.phone?.trim()) lines.push(`TEL;TYPE=CELL:${input.phone.trim()}`)
-  if (input.email?.trim()) lines.push(`EMAIL:${input.email.trim()}`)
+  if (input.phone?.trim()) lines.push(`TEL;TYPE=CELL:${oneLine(input.phone)}`)
+  if (input.email?.trim()) lines.push(`EMAIL:${oneLine(input.email)}`)
   if (input.website?.trim()) {
-    const w = input.website.trim()
+    const w = oneLine(input.website)
     lines.push(`URL:${/^https?:\/\//i.test(w) ? w : `https://${w}`}`)
   }
   if (input.address?.trim()) lines.push(`ADR;TYPE=WORK:;;${esc(input.address.trim())};;;;`)

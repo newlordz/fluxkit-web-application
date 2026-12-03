@@ -2243,6 +2243,13 @@ test("API Pool: the endpoint probe refuses every form of a loopback address", ()
     "2130706433",
     "0x7f000001",
     "::ffff:127.0.0.1",
+    "::ffff:7f00:1",
+    "::ffff:a9fe:a9fe",
+    "::ffff:0:7f00:1",
+    "::7f00:1",
+    "64:ff9b::7f00:1",
+    "2002:7f00:1::",
+    "2001::1",
     "0.0.0.0",
     "10.1.2.3",
     "169.254.169.254",
@@ -2264,9 +2271,67 @@ test("API Pool: the endpoint probe refuses every form of a loopback address", ()
     assert.equal(isPrivate(blocked), true, `${blocked} must never be dialed by the server`)
   }
 
-  for (const allowed of ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946", "test.example.com"]) {
+  for (const allowed of [
+    "93.184.216.34",
+    "2606:2800:220:1:248:1893:25c8:1946",
+    "::ffff:8.8.8.8",
+    "64:ff9b::8.8.8.8",
+    "2002:808:808::",
+    "test.example.com",
+  ]) {
     assert.equal(isPrivate(allowed), false, `${allowed} is a legitimate public endpoint`)
   }
+})
+
+// The provider specs decide auth headers and what counts as "the key worked",
+// so they are asserted directly instead of dialling each vendor from the suite.
+test("API Pool: provider specs build authenticated probes and judge their answers", () => {
+  const file = path.resolve("api/cloud-apis/ping.ts")
+  const compiled = ts.transpileModule(fs.readFileSync(file, "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  const mod = { exports: {} }
+  vm.runInThisContext(`(function (exports, require, module) {\n${compiled}\n})`, {
+    filename: file,
+  })(
+    mod.exports,
+    (id) => (id.includes("/server/_lib/auth.ts") ? { requireAdmin: async () => ({ id: "admin" }) } : require(id)),
+    mod,
+  )
+  const specs = mod.exports.PROVIDER_SPECS
+  assert.ok(specs.mistral && specs.deepl && specs.cloudinary && specs.exchangerate)
+
+  const mistral = specs.mistral.buildRequest(new URL("https://api.mistral.ai/v1"), "ms_key", "")
+  assert.equal(mistral.url, "https://api.mistral.ai/v1/models")
+  assert.equal(mistral.headers.Authorization, "Bearer ms_key")
+  assert.equal(specs.mistral.isAccepted(200, true, ""), true)
+  assert.equal(specs.mistral.isAccepted(401, true, ""), false)
+
+  const deepl = specs.deepl.buildRequest(new URL("https://api-free.deepl.com"), "dl_key", "")
+  assert.equal(deepl.url, "https://api-free.deepl.com/v2/usage")
+  assert.equal(deepl.headers.Authorization, "DeepL-Auth-Key dl_key")
+  assert.equal(specs.deepl.isAccepted(200, true, ""), true)
+  assert.equal(specs.deepl.isAccepted(403, true, '{"message":"Authorization failed"}'), false)
+
+  const cloud = specs.cloudinary.buildRequest(new URL("https://api.cloudinary.com/v1_1"), "c_key", "c_secret")
+  assert.equal(cloud.url, "https://api.cloudinary.com/v1_1/pool-authcheck/image/upload")
+  assert.equal(cloud.method, "POST")
+  assert.equal(
+    cloud.headers.Authorization,
+    `Basic ${Buffer.from("c_key:c_secret").toString("base64")}`,
+  )
+  const named = specs.cloudinary.buildRequest(new URL("https://api.cloudinary.com/v1_1/acme"), "c_key", "c_secret")
+  assert.equal(named.url, "https://api.cloudinary.com/v1_1/acme/image/upload")
+  // Valid pair + unknown cloud is a pass; an unknown key is a real failure.
+  assert.equal(specs.cloudinary.isAccepted(401, true, '{"error":{"message":"cloud_name mismatch"}}'), true)
+  assert.equal(specs.cloudinary.isAccepted(401, true, '{"error":{"message":"unknown api_key"}}'), false)
+  assert.equal(specs.cloudinary.isAccepted(401, false, '{"error":{"message":"cloud_name mismatch"}}'), false)
+  assert.equal(specs.cloudinary.isAccepted(400, true, '{"error":{"message":"Missing required parameter - file"}}'), true)
+
+  const rates = specs.exchangerate.buildRequest(new URL("https://v6.exchangerate-api.com/v6"), "ex_key", "")
+  assert.equal(rates.url, "https://v6.exchangerate-api.com/v6/ex_key/latest/USD")
+  assert.equal(specs.exchangerate.isAccepted(200, true, ""), true)
+  assert.equal(specs.exchangerate.isAccepted(403, true, ""), false)
 })
 
 // ---------------------------------------------------------------------------
@@ -2524,6 +2589,32 @@ test("Users API: a sub-administrator cannot promote an account to administrator"
 
   assert.equal(res._getStatus(), 403)
   assert.equal(s.calls.some((call) => /update users/i.test(call.sql)), false)
+})
+
+test("Users API: a sub-administrator cannot grant themselves Pro status", async () => {
+  const staff = {
+    ...ROOT_USER,
+    id: "usr_subadmin",
+    email: "staff@example.com",
+    role: "sub-admin",
+    subscription_tier: "standard",
+    pro_status: "none",
+  }
+  const s = usersStubs({ actor: staff, target: staff })
+  const handler = loadHandler("server/db/users.ts", {
+    "../_lib/db.ts": s.db,
+    "../_lib/auth.ts": s.auth,
+  })
+  const { req, res } = createMockReqRes({
+    method: "POST",
+    body: { user: { id: staff.id, subscriptionTier: "pro", proStatus: "active", unlockedTools: ["pdf-merge"] } },
+  })
+  await handler(req, res)
+
+  assert.equal(res._getStatus(), 200)
+  const update = s.calls.find((call) => /update users set name = coalesce/i.test(call.sql))
+  assert.ok(update)
+  assert.doesNotMatch(update.sql, /role =|subscription_tier =|pro_status =|unlocked_tools =/)
 })
 
 test("Public database status does not expose an administrator email", async () => {

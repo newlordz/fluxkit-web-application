@@ -230,7 +230,6 @@ export interface Tool {
   icon: LucideIcon
   available: boolean
   popular?: boolean
-  integrationRequired?: boolean
   badgeColor?: ToolBadgeColor
   badgeIconType?: BadgeIconType
   formatBadge?: string
@@ -285,6 +284,18 @@ export const tools: Tool[] = [
     "blue",
     "word",
     "DOCX",
+  ),
+  tool(
+    "bulk-letters",
+    "Bulk Letters",
+    "Mail-merge your Word letter with a spreadsheet and download every personalized letter as DOCX or PDF, ready to print.",
+    "File tools",
+    Mail,
+    true,
+    true,
+    "teal",
+    "merge",
+    "MERGE",
   ),
   tool(
     "split-pdf",
@@ -493,7 +504,7 @@ export const tools: Tool[] = [
   tool(
     "sign-pdf",
     "Sign PDF",
-    "Place a drawn or typed signature on a page. A visual stamp, not a verified e-signature.",
+    "Collect signatures from multiple signers, place fields on any page, and download a flattened PDF with a hash-chained audit trail.",
     "File tools",
     PenTool,
     true,
@@ -696,21 +707,18 @@ export const tools: Tool[] = [
     "qr",
     "ICS",
   ),
-  {
-    ...tool(
-      "audio-text",
-      "Audio to Text",
-      "Turn voice recordings into editable, downloadable text with smart transcription.",
-      "Audio tools",
-      AudioLines,
-      true,
-      true,
-      "amber",
-      "audio",
-      "BACKEND",
-    ),
-    integrationRequired: true,
-  },
+  tool(
+    "audio-text",
+    "Audio to Text",
+    "Turn voice recordings into editable, downloadable text with smart transcription.",
+    "Audio tools",
+    AudioLines,
+    true,
+    true,
+    "amber",
+    "audio",
+    "AUDIO",
+  ),
 
   // --- Productivity, AI & Workspace Utilities ---
   tool(

@@ -372,7 +372,12 @@ const RESET_HASH_PREFIX = "hmac-sha256$"
 function hashResetCode(code: string, salt: string): string {
   const secret = process.env.PASSWORD_RESET_SECRET || process.env.SUPABASE_DB_URL
   if (!secret) throw new Error("Password recovery is not configured")
-  const digest = crypto.createHmac("sha256", secret).update(`${salt}:${code}`).digest("hex")
+  // The purpose prefix separates this digest from the email-verification digest
+  // even when both fall back to the same underlying secret.
+  const digest = crypto
+    .createHmac("sha256", secret)
+    .update(`password-reset:${salt}:${code}`)
+    .digest("hex")
   return `${RESET_HASH_PREFIX}${digest}`
 }
 
@@ -459,7 +464,10 @@ function hashVerificationCode(code: string, salt: string): string {
   const secret =
     process.env.EMAIL_VERIFICATION_SECRET || process.env.PASSWORD_RESET_SECRET || process.env.SUPABASE_DB_URL
   if (!secret) throw new Error("Email verification is not configured")
-  const digest = crypto.createHmac("sha256", secret).update(`${salt}:${code}`).digest("hex")
+  const digest = crypto
+    .createHmac("sha256", secret)
+    .update(`email-verification:${salt}:${code}`)
+    .digest("hex")
   return `${RESET_HASH_PREFIX}${digest}`
 }
 

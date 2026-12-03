@@ -2,6 +2,14 @@ import { PDFDocument, StandardFonts, rgb } from "pdf-lib"
 
 import { buildZipArchive } from "./services"
 
+const CSV_FORMULA_PREFIX = /^[=+\-@\t\r]/
+
+function escapeCsvField(value: unknown): string {
+  const text = value == null ? "" : String(value)
+  const safe = CSV_FORMULA_PREFIX.test(text) ? `'${text}` : text
+  return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe
+}
+
 // ============================================================================
 
 // 1. EDI (Electronic Data Interchange) ANSI X12 & EDIFACT CONVERSIONS
@@ -459,7 +467,7 @@ export function convertEDIToCSV(ediText: string): string {
 
         "",
 
-        `"${seg.raw.replace(/"/g, '""')}"`,
+        seg.raw,
       ])
     } else {
       seg.elements.forEach((val, elIdx) => {
@@ -472,15 +480,15 @@ export function convertEDIToCSV(ediText: string): string {
 
           String(elIdx + 1),
 
-          `"${val.replace(/"/g, '""')}"`,
+          val,
 
-          elIdx === 0 ? `"${seg.raw.replace(/"/g, '""')}"` : "",
+          elIdx === 0 ? seg.raw : "",
         ])
       })
     }
   })
 
-  return rows.map((r) => r.join(",")).join("\n")
+  return rows.map((r) => r.map(escapeCsvField).join(",")).join("\n")
 }
 
 /**

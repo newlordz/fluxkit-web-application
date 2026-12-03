@@ -136,9 +136,13 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         return json(res, 400, { ok: false, error: "Invalid payload: user object required" })
       }
 
-      const isAdmin = actor.role === "admin" || actor.role === "sub-admin"
+      // Only a full administrator may edit another account, and only a full
+      // administrator may write privileged fields. A sub-admin edits their own
+      // display name and avatar and nothing else, so a staff session cannot grant
+      // itself (or anyone else) Pro status or extra unlocked tools.
+      const isFullAdmin = actor.role === "admin"
       const targetId = String(incoming.id ?? actor.id)
-      if (!isAdmin && targetId !== actor.id) {
+      if (!isFullAdmin && targetId !== actor.id) {
         return json(res, 403, { ok: false, error: "You may only update your own profile" })
       }
 
@@ -147,14 +151,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       if (target && isRootAdmin(target) && !rootSelf) {
         return json(res, 403, { ok: false, error: "The root administrator cannot be modified" })
       }
-      if (
-        actor.role === "sub-admin" &&
-        ((target?.role === "admin") || incoming.role === "admin")
-      ) {
-        return json(res, 403, { ok: false, error: "Sub-administrators cannot modify administrators" })
-      }
 
-      if (isAdmin && !rootSelf) {
+      const privilegedUpdate = isFullAdmin && !rootSelf
+      if (privilegedUpdate) {
         await queryAuthoritative(
           `update users
              set name = coalesce($2, name),
@@ -193,7 +192,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
       await queryAuthoritative(
         `insert into audit_log (actor_user_id, action, target, metadata) values ($1, $2, $3, $4)`,
-        [actor.id, isAdmin && !rootSelf ? "user.update.privileged" : "user.update.self", targetId, JSON.stringify({ name: incoming.name ?? null })],
+        [actor.id, privilegedUpdate ? "user.update.privileged" : "user.update.self", targetId, JSON.stringify({ name: incoming.name ?? null })],
       )
 
       return json(res, 200, { ok: true, user: toClient(rows[0]) })

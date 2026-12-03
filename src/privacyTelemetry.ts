@@ -8,11 +8,18 @@ import {
   type FunnelStage,
 } from "../shared/insights"
 
+declare const __PRODUCT_INSIGHTS_ENABLED__: boolean | undefined
+
+// The build-time define is the real switch; the process.env fallback only runs
+// in the Node test harness, where the define global does not exist.
 const configured =
   typeof process !== "undefined"
     ? process.env?.VITE_ENABLE_PRODUCT_INSIGHTS
     : undefined
-const enabled = configured !== "false"
+const enabled =
+  typeof __PRODUCT_INSIGHTS_ENABLED__ === "boolean"
+    ? __PRODUCT_INSIGHTS_ENABLED__
+    : configured !== "false"
 
 let visitId = ""
 let visitToken = ""
