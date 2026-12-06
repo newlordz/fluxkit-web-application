@@ -50,6 +50,7 @@ export const TOOL_IDS = [
   "qr-vcard",
   "qr-batch",
   "qr-event",
+  "audio-editor",
   "audio-text",
   "ocr",
   "password",
