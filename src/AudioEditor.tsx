@@ -127,6 +127,7 @@ export default function AudioEditor({
   const [revision, setRevision] = useState(0)
   const [readOnly, setReadOnly] = useState(false)
   const [handoffPending, setHandoffPending] = useState(false)
+  const [claimEpoch, setClaimEpoch] = useState(0)
   const autosaveTimer = useRef<number | undefined>(undefined)
   const channelRef = useRef<BroadcastChannel | null>(null)
   const tabIdRef = useRef("")
@@ -670,6 +671,7 @@ export default function AudioEditor({
 
   // Keep the ownership fresh; a tab that stops heartbeating loses the project after 15 s.
   // Checked before each beat: a tab that lost ownership must stop editing instead of refreshing.
+  // A bumped `claimEpoch` (from takeOver) rebuilds this loop so a re-claimed tab keeps beating.
   useEffect(() => {
     if (!projectId) return
     let demoted = false
@@ -690,7 +692,7 @@ export default function AudioEditor({
       })()
     }, 5000)
     return () => window.clearInterval(interval)
-  }, [projectId])
+  }, [projectId, claimEpoch])
 
   useEffect(
     () => () => {
@@ -778,6 +780,7 @@ export default function AudioEditor({
     stoppedRef.current = false
     setReadOnly(false)
     setSaveNote("")
+    setClaimEpoch((n) => n + 1)
     channelRef.current?.postMessage({ type: "claim", projectId: id, tabId: tabIdRef.current })
   }
 
