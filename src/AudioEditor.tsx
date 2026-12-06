@@ -102,7 +102,10 @@ export default function AudioEditor({
   const startDrag = (event: ReactPointerEvent<HTMLElement>, clip: { id: string; track: TrackId; start: number }) => {
     if (event.button !== 0) return
     dragRef.current = { id: clip.id, startX: event.clientX, startY: event.clientY, origin: clip.start, track: clip.track }
-    event.currentTarget.setPointerCapture(event.pointerId)
+    // Capture on the lane, not the clip: a cross-lane preview remounts the clip button,
+    // which would take the capture (and the pointerup) with it. The lane stays mounted.
+    const lane = event.currentTarget.closest(".ae-lane") as HTMLElement | null
+    lane?.setPointerCapture(event.pointerId)
   }
 
   const moveDrag = (event: ReactPointerEvent<HTMLElement>) => {
@@ -120,7 +123,11 @@ export default function AudioEditor({
     dragRef.current = null
     setDragPreview(null)
     // A tap selects; it must not snapshot an unchanged project.
-    if (Math.abs(event.clientX - drag.startX) < 3 && Math.abs(event.clientY - drag.startY) < 3) return
+    // Capture sits on the lane, so the click is retargeted there and selection happens here.
+    if (Math.abs(event.clientX - drag.startX) < 3 && Math.abs(event.clientY - drag.startY) < 3) {
+      setSelectedId(drag.id)
+      return
+    }
     const target = trackAtPoint(event.clientX, event.clientY)
     if (!target) return
     const delta = (event.clientX - drag.startX) / (PX_PER_SECOND * zoom)
@@ -141,6 +148,11 @@ export default function AudioEditor({
     commit((current) => moveClip(current, drag.id, "main", 0, index))
   }
 
+  const cancelDrag = () => {
+    dragRef.current = null
+    setDragPreview(null)
+  }
+
   const startTrim = (event: ReactPointerEvent<HTMLElement>, clip: { id: string }, edge: "start" | "end") => {
     if (event.button !== 0) return
     event.stopPropagation()
@@ -152,7 +164,9 @@ export default function AudioEditor({
     const trim = trimRef.current
     if (!trim) return
     const delta = (event.clientX - trim.startX) / (PX_PER_SECOND * zoom)
-    setTrimPreview({ ...trim, delta })
+    // Keep the ref in step with the preview: endTrim reads delta from here to commit.
+    trimRef.current = { ...trim, delta }
+    setTrimPreview(trimRef.current)
   }
 
   const endTrim = () => {
@@ -161,6 +175,11 @@ export default function AudioEditor({
     setTrimPreview(null)
     if (!trim || Math.abs(trim.delta) < 0.01) return
     commit((current) => trimClip(current, trim.id, trim.edge, trim.delta))
+  }
+
+  const cancelTrim = () => {
+    trimRef.current = null
+    setTrimPreview(null)
   }
 
   useEffect(() => {
@@ -352,7 +371,12 @@ export default function AudioEditor({
           <button
             type="button"
             className="ae-ghost"
-            onClick={() => commit((current) => deleteClip(current, selected.id))}
+            onClick={() => {
+              commit((current) => deleteClip(current, selected.id))
+              // Clear the selection too, or a later Backspace re-deletes a missing id and
+              // records a duplicate history snapshot that swallows an undo step.
+              setSelectedId(null)
+            }}
           >
             <Trash2 size={16} /> Delete
           </button>
@@ -417,14 +441,18 @@ export default function AudioEditor({
 
       <div className="ae-lanes" style={{ "--ae-zoom": zoom } as CSSProperties}>
         {(["main", "overlay"] as const).map((track) => (
-          <div className={`ae-lane ae-lane-${track}`} key={track}>
+          <div
+            className={`ae-lane ae-lane-${track}`}
+            key={track}
+            onPointerMove={moveDrag}
+            onPointerUp={endDrag}
+            onPointerCancel={cancelDrag}
+          >
             <span className="ae-lane-label">{track === "main" ? "Main" : "Overlay"}</span>
             <div
               className="ae-lane-track"
               data-track={track}
               style={{ width: `${Math.max(100, (duration + 2) * PX_PER_SECOND * zoom)}px` }}
-              onPointerMove={moveDrag}
-              onPointerUp={endDrag}
             >
               {clips
                 .filter((clip) => (dragPreview?.id === clip.id ? dragPreview.track : clip.track) === track)
@@ -467,6 +495,7 @@ export default function AudioEditor({
                         onPointerDown={(event) => startTrim(event, clip, "start")}
                         onPointerMove={moveTrim}
                         onPointerUp={endTrim}
+                        onPointerCancel={cancelTrim}
                       />
                       <span
                         className="ae-trim ae-trim-end"
@@ -479,6 +508,7 @@ export default function AudioEditor({
                         onPointerDown={(event) => startTrim(event, clip, "end")}
                         onPointerMove={moveTrim}
                         onPointerUp={endTrim}
+                        onPointerCancel={cancelTrim}
                       />
                     </button>
                   )
