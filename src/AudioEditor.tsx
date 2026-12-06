@@ -6,7 +6,7 @@ import {
   type CSSProperties,
   type PointerEvent as ReactPointerEvent,
 } from "react"
-import { Copy, FolderOpen, Plus, Redo2, Scissors, Trash2, Undo2 } from "lucide-react"
+import { Copy, Download, FolderOpen, Pause, Play, Plus, Redo2, Scissors, Trash2, Undo2 } from "lucide-react"
 import {
   addClip,
   applyHistory,
@@ -26,8 +26,11 @@ import {
   type ProjectState,
   type TrackId,
 } from "./audioEditor/model.ts"
+import { buildSchedule } from "./audioEditor/schedule.ts"
 import { createProjectStore, type ProjectSummary, type ProjectStore } from "./audioEditor/storage.ts"
 import { computePeaks, drawWaveform } from "./audioEditor/waveform.ts"
+import { encodeWav } from "./audioEditor/wav.ts"
+import { encodeMp3 } from "./audioEditor/mp3.ts"
 import ProjectLibrary from "./audioEditor/ProjectLibrary.tsx"
 
 const MAX_FILE = 200 * 1024 * 1024
@@ -75,12 +78,22 @@ export default function AudioEditor({
   const [playhead, setPlayhead] = useState(0)
   const [zoom, setZoom] = useState(1)
   const [notice, setNotice] = useState("")
+  const [playing, setPlaying] = useState(false)
+  const [exportOpen, setExportOpen] = useState(false)
+  const [exportFormat, setExportFormat] = useState<"mp3" | "wav">("mp3")
+  const [exportBitrate, setExportBitrate] = useState<128 | 192>(128)
+  const [exporting, setExporting] = useState(false)
+  const [exportProgress, setExportProgress] = useState(0)
 
   const state = history.present
   const storeRef = useRef<ProjectStore | null>(null)
   const contextRef = useRef<AudioContext | null>(null)
   const pickerRef = useRef<HTMLInputElement | null>(null)
   const decodedRef = useRef(0)
+  const sourceNodesRef = useRef<AudioBufferSourceNode[]>([])
+  const playStartRef = useRef(0)
+  const playFromRef = useRef(0)
+  const rafRef = useRef(0)
 
   const duration = projectDuration(state)
   const clips = useMemo(() => timelineClips(state), [state])
@@ -92,6 +105,116 @@ export default function AudioEditor({
       const next = operation(current.present)
       return next === current.present ? current : applyHistory(current, next)
     })
+  }
+
+  // Preview and export share this one scheduler (and therefore buildSchedule), so the
+  // rendered mix always matches what the playhead auditioned.
+  function schedulePlayback(context: BaseAudioContext, destination: AudioNode, from: number) {
+    const schedule = buildSchedule(state, from)
+    const nodes: AudioBufferSourceNode[] = []
+    for (const entry of schedule.entries) {
+      const source = sources.get(entry.sourceId)
+      if (!source) continue
+      const node = context.createBufferSource()
+      node.buffer = source.buffer
+      const gain = context.createGain()
+      const at = context.currentTime + entry.when
+      gain.gain.setValueAtTime(entry.gain, at)
+      if (entry.fadeIn > 0) gain.gain.linearRampToValueAtTime(entry.gain, at + entry.fadeIn)
+      if (entry.fadeOut > 0) {
+        const fadeStart = at + Math.max(entry.fadeIn, entry.duration - entry.fadeOut)
+        gain.gain.setValueAtTime(entry.gain, fadeStart)
+        gain.gain.linearRampToValueAtTime(0, at + entry.duration)
+      }
+      node.connect(gain)
+      gain.connect(destination)
+      node.start(at, entry.offset, entry.duration)
+      nodes.push(node)
+    }
+    return nodes
+  }
+
+  function stopPlayback() {
+    cancelAnimationFrame(rafRef.current)
+    for (const node of sourceNodesRef.current) {
+      try {
+        node.stop()
+      } catch {
+        /* already stopped */
+      }
+    }
+    sourceNodesRef.current = []
+    setPlaying(false)
+  }
+
+  async function togglePlay() {
+    if (playing) {
+      stopPlayback()
+      return
+    }
+    if (duration <= 0) return
+    const context = getContext()
+    await context.resume()
+    // Restarting from the very end replays the mix from the top.
+    const from = playhead >= duration - 0.01 ? 0 : playhead
+    setPlayhead(from)
+    playFromRef.current = from
+    playStartRef.current = context.currentTime
+    sourceNodesRef.current = schedulePlayback(context, context.destination, from)
+    setPlaying(true)
+    const end = duration
+    const tick = () => {
+      const next = playFromRef.current + (context.currentTime - playStartRef.current)
+      setPlayhead(Math.min(end, next))
+      if (next >= end) {
+        stopPlayback()
+        return
+      }
+      rafRef.current = requestAnimationFrame(tick)
+    }
+    rafRef.current = requestAnimationFrame(tick)
+  }
+
+  async function exportMix() {
+    if (exporting) return
+    setExporting(true)
+    setExportProgress(0)
+    try {
+      // A fresh offline graph per render: the realtime context keeps auditioning untouched.
+      const length = Math.max(1, Math.ceil(duration * 44100))
+      const offline = new OfflineAudioContext(2, length, 44100)
+      schedulePlayback(offline, offline.destination, 0)
+      const rendered = await offline.startRendering()
+      const left = rendered.getChannelData(0)
+      const right = rendered.numberOfChannels > 1 ? rendered.getChannelData(1) : left
+      let bytes: Uint8Array
+      let mime: string
+      let extension: string
+      if (exportFormat === "wav") {
+        bytes = encodeWav([left, right], 44100)
+        mime = "audio/wav"
+        extension = "wav"
+      } else {
+        bytes = await encodeMp3(left, right, 44100, exportBitrate, setExportProgress)
+        mime = "audio/mpeg"
+        extension = "mp3"
+      }
+      // bytes is ArrayBuffer-backed; the cast narrows away the SharedArrayBuffer union BlobPart rejects.
+      const view = new Uint8Array(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength)
+      const blob = new Blob([view], { type: mime })
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement("a")
+      link.href = url
+      link.download = `masterfilepro-mix.${extension}`
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(url), 1500)
+      setNotice(`Mix exported as ${extension.toUpperCase()}.`)
+    } catch {
+      setNotice("Export failed. Try a shorter mix or the other format.")
+    } finally {
+      setExporting(false)
+      setExportOpen(false)
+    }
   }
 
   const dragRef = useRef<DragState | null>(null)
@@ -199,6 +322,13 @@ export default function AudioEditor({
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
   }, [selectedId, commit])
+
+  useEffect(
+    () => () => stopPlayback(),
+    // Only on unmount: stopPlayback reads refs, so the first closure is still correct.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  )
 
   async function addFiles(files: File[]) {
     for (const file of files) {
@@ -357,7 +487,25 @@ export default function AudioEditor({
             −
           </button>
         </div>
-        <div className="ae-toolbar-group" />
+        <div className="ae-toolbar-group">
+          <button
+            type="button"
+            className="ae-primary"
+            aria-label={playing ? "Pause" : "Play"}
+            aria-pressed={playing}
+            onClick={() => void togglePlay()}
+          >
+            {playing ? <Pause size={16} /> : <Play size={16} />}
+          </button>
+          <button
+            type="button"
+            className="ae-primary"
+            onClick={() => setExportOpen(true)}
+            disabled={duration === 0 || exporting}
+          >
+            <Download size={16} /> {exporting ? `Exporting ${Math.round(exportProgress * 100)}%` : "Export"}
+          </button>
+        </div>
       </header>
 
       {notice && (
@@ -453,6 +601,12 @@ export default function AudioEditor({
               className="ae-lane-track"
               data-track={track}
               style={{ width: `${Math.max(100, (duration + 2) * PX_PER_SECOND * zoom)}px` }}
+              onPointerDown={(event) => {
+                // Empty lane only: a clip (or its trim handle) starts a drag instead.
+                if (event.target !== event.currentTarget) return
+                const rect = event.currentTarget.getBoundingClientRect()
+                setPlayhead(Math.max(0, Math.min(duration, (event.clientX - rect.left) / (PX_PER_SECOND * zoom))))
+              }}
             >
               {clips
                 .filter((clip) => (dragPreview?.id === clip.id ? dragPreview.track : clip.track) === track)
@@ -525,6 +679,38 @@ export default function AudioEditor({
         </span>
         <span>{projectName || "Untitled draft"}</span>
       </footer>
+
+      {exportOpen && (
+        <div className="ae-export" role="dialog" aria-modal="true" aria-label="Export mix">
+          <h3>Export mix</h3>
+          <label>
+            <input type="radio" name="format" checked={exportFormat === "mp3"} onChange={() => setExportFormat("mp3")} /> MP3
+          </label>
+          <label>
+            <input type="radio" name="format" checked={exportFormat === "wav"} onChange={() => setExportFormat("wav")} /> WAV
+            (lossless)
+          </label>
+          {exportFormat === "mp3" && (
+            <label>
+              Quality
+              <select
+                value={exportBitrate}
+                onChange={(event) => setExportBitrate(Number(event.target.value) as 128 | 192)}
+              >
+                <option value={128}>128 kbps</option>
+                <option value={192}>192 kbps</option>
+              </select>
+            </label>
+          )}
+          <button type="button" className="ae-primary" onClick={() => void exportMix()} disabled={exporting}>
+            <Download size={16} />
+            {exporting ? `Exporting ${Math.round(exportProgress * 100)}%` : "Download"}
+          </button>
+          <button type="button" className="ae-ghost" onClick={() => setExportOpen(false)}>
+            Cancel
+          </button>
+        </div>
+      )}
 
       {libraryOpen && (
         <ProjectLibrary
