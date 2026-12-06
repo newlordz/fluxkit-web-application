@@ -94,6 +94,9 @@ export default function AudioEditor({
   const playStartRef = useRef(0)
   const playFromRef = useRef(0)
   const rafRef = useRef(0)
+  // Synchronous guard: `playing` only flips after resume() settles, so two fast presses
+  // would both schedule nodes and the later set would orphan the earlier one.
+  const startingRef = useRef(false)
 
   const duration = projectDuration(state)
   const clips = useMemo(() => timelineClips(state), [state])
@@ -119,8 +122,12 @@ export default function AudioEditor({
       node.buffer = source.buffer
       const gain = context.createGain()
       const at = context.currentTime + entry.when
-      gain.gain.setValueAtTime(entry.gain, at)
-      if (entry.fadeIn > 0) gain.gain.linearRampToValueAtTime(entry.gain, at + entry.fadeIn)
+      if (entry.fadeIn > 0) {
+        gain.gain.setValueAtTime(0, at)
+        gain.gain.linearRampToValueAtTime(entry.gain, at + entry.fadeIn)
+      } else {
+        gain.gain.setValueAtTime(entry.gain, at)
+      }
       if (entry.fadeOut > 0) {
         const fadeStart = at + Math.max(entry.fadeIn, entry.duration - entry.fadeOut)
         gain.gain.setValueAtTime(entry.gain, fadeStart)
@@ -144,17 +151,24 @@ export default function AudioEditor({
       }
     }
     sourceNodesRef.current = []
+    startingRef.current = false
     setPlaying(false)
   }
 
   async function togglePlay() {
+    if (startingRef.current) return
     if (playing) {
       stopPlayback()
       return
     }
     if (duration <= 0) return
     const context = getContext()
-    await context.resume()
+    startingRef.current = true
+    try {
+      await context.resume()
+    } finally {
+      startingRef.current = false
+    }
     // Restarting from the very end replays the mix from the top.
     const from = playhead >= duration - 0.01 ? 0 : playhead
     setPlayhead(from)
