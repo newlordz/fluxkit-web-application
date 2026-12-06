@@ -51,6 +51,30 @@ test("an explicit save bumps the revision and a stale save is rejected", async (
   assert.equal(stale.reason, "conflict")
 })
 
+test("a draft save never lowers the stored revision", async () => {
+  const store = fresh()
+  const accepted = await store.saveProject(project({ name: "Mix" }), [{ id: "s1", blob: blob() }], 0)
+  assert.equal(accepted.ok, true)
+  assert.equal(accepted.revision, 1)
+  await store.saveDraft(project({ name: "Stale draft", revision: 0 }))
+  const loaded = await store.load("p1")
+  assert.equal(loaded.revision, 1)
+  const stale = await store.saveProject(project({ name: "Old" }), [], 0)
+  assert.equal(stale.ok, false)
+  assert.equal(stale.reason, "conflict")
+})
+
+test("a rejected stale save writes nothing", async () => {
+  const store = fresh()
+  await store.saveProject(project({ name: "Mix" }), [], 0)
+  const stale = await store.saveProject(project({ name: "Old", revision: 0 }), [], 0)
+  assert.equal(stale.ok, false)
+  assert.equal(stale.reason, "conflict")
+  const loaded = await store.load("p1")
+  assert.equal(loaded.name, "Mix")
+  assert.equal(loaded.revision, 1)
+})
+
 test("ownership is single-writer and stale heartbeats can be replaced", async () => {
   const store = fresh()
   assert.equal(await store.claim("p1", "tab-a", 1000), true)

@@ -98,11 +98,30 @@ export function createProjectStore(factory: IDBFactory, dbName = "masterfilepro-
           for (const { id, blob } of blobs) sources.put({ id, blob })
           result = { ok: true, revision: next.revision }
         }
+        // Only oncomplete may report the queued result: an ok:true queued there is a real commit,
+        // whereas an ok:true queued before a commit-time failure would be a lie. A conflict must
+        // survive aborting, so an already-failed result is kept as-is.
         txn.oncomplete = () => resolve(result ?? { ok: false, reason: "unavailable" })
-        txn.onerror = () => resolve(result ?? toSaveFailure(txn.error))
-        txn.onabort = () => resolve(result ?? toSaveFailure(txn.error))
+        const failWrite = () =>
+          resolve(result && !result.ok ? result : toSaveFailure(txn.error))
+        txn.onerror = failWrite
+        txn.onabort = failWrite
         if (expected === undefined) {
-          putAll({ ...project, updatedAt: Date.now() })
+          // A draft must not lower the stored revision, or a later explicit save from the same
+          // stale snapshot could pass the guard and overwrite newer content.
+          const get = projects.get(project.id)
+          get.onsuccess = () => {
+            const current = get.result as StoredProject | undefined
+            putAll({
+              ...project,
+              revision: Math.max(project.revision, current?.revision ?? 0),
+              updatedAt: Date.now(),
+            })
+          }
+          get.onerror = () => {
+            result = toSaveFailure(get.error)
+            try { txn.abort() } catch { /* already closed */ }
+          }
           return
         }
         const get = projects.get(project.id)
