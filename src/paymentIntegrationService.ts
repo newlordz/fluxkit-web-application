@@ -239,7 +239,7 @@ export function getGateway(
   return getAllGateways().find((g) => g.id === id)
 }
 
-export function saveGateway(config: PaymentGatewayConfig): void {
+export function saveGateway(config: PaymentGatewayConfig): Promise<void> {
   const current = getAllGateways()
 
   const updated = current.map((g) => (g.id === config.id ? config : g))
@@ -257,14 +257,18 @@ export function saveGateway(config: PaymentGatewayConfig): void {
   if (typeof fetch !== "undefined") {
     // Only the edited gateway travels, so a stale local copy can never clear a
     // different provider's stored keys.
-    fetch("/api/db/gateways", {
+    return fetch("/api/db/gateways", {
       method: "POST",
 
       headers: authHeaders({ "Content-Type": "application/json" }),
 
       body: JSON.stringify({ gateways: [config] }),
-    }).catch(() => null)
+    })
+      .then(() => undefined)
+      .catch(() => undefined)
   }
+
+  return Promise.resolve()
 }
 
 export async function syncGatewaysWithServer(): Promise<PaymentGatewayConfig[]> {
@@ -619,6 +623,7 @@ export async function triggerLivePaystackCheckout(options: {
   tool: string
   amountInSubunits: number
   currency: string
+  billing?: "monthly" | "yearly"
 }): Promise<void> {
   if (typeof window === "undefined") throw new Error("Payment checkout requires a browser window.")
 
@@ -630,6 +635,7 @@ export async function triggerLivePaystackCheckout(options: {
       tool: options.tool,
       amount: options.amountInSubunits,
       currency: options.currency,
+      ...(options.billing ? { billing: options.billing } : {}),
       callback_url: callbackUrl.toString(),
     }),
   })
@@ -650,6 +656,11 @@ export async function verifyLivePaystackPayment(reference: string): Promise<any>
     headers: authHeaders(),
   })
   const data = await response.json().catch(() => null)
+  // The webhook may have settled this payment before the browser returned, in which
+  // case the charge is already active and the buyer should not see an error.
+  if ((response.status === 409 || response.status === 402) && /already been processed/i.test(String(data?.message || ""))) {
+    return { ok: true, status: "already-settled" }
+  }
   if (!response.ok || !data?.ok || data?.status !== "success") {
     throw new Error(data?.message || "Payment verification is still pending.")
   }

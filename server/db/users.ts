@@ -11,14 +11,17 @@ interface UserRow {
   role: string
   subscription_tier: string
   pro_status: string
+  pro_expires_at: string | Date | null
   unlocked_tools: string[]
+  unlock_expires_at: Record<string, string>
   must_reset_password: boolean
   created_at: string
   last_login_at: string | null
 }
 
 const SELECT = `select id, email, name, avatar, provider, role, subscription_tier, pro_status,
-                       unlocked_tools, must_reset_password, created_at, last_login_at
+                       pro_expires_at, unlocked_tools, unlock_expires_at,
+                       must_reset_password, created_at, last_login_at
                   from users`
 
 const ROOT_ADMIN_IDS = new Set(["usr_admin_default"])
@@ -38,7 +41,9 @@ function toClient(row: UserRow) {
     role: row.role,
     subscriptionTier: row.subscription_tier,
     proStatus: row.pro_status,
+    proExpiresAt: row.pro_expires_at,
     unlockedTools: row.unlocked_tools,
+    unlockExpiresAt: row.unlock_expires_at,
     requirePasswordReset: row.must_reset_password,
     createdAt: row.created_at,
     lastLoginAt: row.last_login_at,
@@ -154,6 +159,20 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
       const privilegedUpdate = isFullAdmin && !rootSelf
       if (privilegedUpdate) {
+        // A tool the administrator newly added, or one whose paid period already ran
+        // out, is a manual grant: its stale expiry is dropped instead of silently
+        // cancelling the grant.
+        const currentTools = target?.unlocked_tools || []
+        const currentExpiry = target?.unlock_expires_at || {}
+        const addedTools = Array.isArray(incoming.unlockedTools)
+          ? incoming.unlockedTools.filter((tool: string) => {
+              if (!currentTools.includes(tool)) return true
+              const expiresAt = currentExpiry[tool]
+              if (!expiresAt) return false
+              const parsed = Date.parse(expiresAt)
+              return !Number.isFinite(parsed) || parsed <= Date.now()
+            })
+          : []
         await queryAuthoritative(
           `update users
              set name = coalesce($2, name),
@@ -161,7 +180,10 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
                  role = coalesce($4, role),
                  subscription_tier = coalesce($5, subscription_tier),
                  pro_status = coalesce($6, pro_status),
+                 pro_expires_at = case when $6 = 'active' then null else pro_expires_at end,
                  unlocked_tools = coalesce($7, unlocked_tools),
+                 unlock_expires_at = case when $9::text[] is null then unlock_expires_at
+                                          else unlock_expires_at - $9::text[] end,
                  must_reset_password = coalesce($8, must_reset_password),
                  updated_at = now()
            where id = $1`,
@@ -174,6 +196,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
             ["none", "pending", "active"].includes(incoming.proStatus) ? incoming.proStatus : null,
             Array.isArray(incoming.unlockedTools) ? incoming.unlockedTools : null,
             typeof incoming.requirePasswordReset === "boolean" ? incoming.requirePasswordReset : null,
+            addedTools.length ? addedTools : null,
           ],
         )
         if (incoming.requirePasswordReset === true) {

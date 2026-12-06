@@ -52,6 +52,8 @@ export interface UserAccount {
 
   proStatus: "none" | "pending" | "active"
 
+  proExpiresAt?: string | null
+
   unlockedTools?: string[]
 
   emailVerified?: boolean
@@ -284,6 +286,9 @@ function isUserAccount(value: unknown): value is UserAccount {
       user.proStatus === "pending" ||
       user.proStatus === "active") &&
     (user.avatar === undefined || typeof user.avatar === "string") &&
+    (user.proExpiresAt === undefined ||
+      user.proExpiresAt === null ||
+      typeof user.proExpiresAt === "string") &&
     (user.unlockedTools === undefined ||
       (Array.isArray(user.unlockedTools) &&
         user.unlockedTools.every((tool) => typeof tool === "string"))) &&
@@ -566,6 +571,7 @@ async function localSignUp(values: SignUpValues): Promise<UserAccount> {
       role: session.user.role,
       subscriptionTier: session.user.subscriptionTier,
       proStatus: session.user.proStatus,
+      proExpiresAt: session.user.proExpiresAt ?? null,
       unlockedTools: session.user.unlockedTools || [],
       emailVerified: session.user.emailVerified === true,
       requirePasswordReset: session.mustResetPassword === true,
@@ -602,6 +608,7 @@ function userFromServerSession(session: ServerSession): UserAccount {
     role: session.user.role,
     subscriptionTier: session.user.subscriptionTier,
     proStatus: session.user.proStatus,
+    proExpiresAt: session.user.proExpiresAt ?? null,
     unlockedTools: session.user.unlockedTools || [],
     emailVerified: session.user.emailVerified === true,
     requirePasswordReset: session.mustResetPassword === true,
@@ -625,6 +632,7 @@ export async function reconcileSessionWithServer(): Promise<"signed-in" | "signe
       local.role !== serverUser.role ||
       local.subscriptionTier !== serverUser.subscriptionTier ||
       local.proStatus !== serverUser.proStatus ||
+      (local.proExpiresAt ?? null) !== (serverUser.proExpiresAt ?? null) ||
       local.provider !== serverUser.provider ||
       local.requirePasswordReset !== serverUser.requirePasswordReset ||
       local.emailVerified !== serverUser.emailVerified ||
@@ -868,6 +876,7 @@ export async function signInWithGoogle(accessToken: string): Promise<UserAccount
     role: data.user.role,
     subscriptionTier: data.user.subscriptionTier,
     proStatus: data.user.proStatus,
+    proExpiresAt: data.user.proExpiresAt ?? null,
     unlockedTools: data.user.unlockedTools || [],
     requirePasswordReset: data.mustResetPassword === true,
     createdAt: existing?.createdAt || new Date().toISOString(),

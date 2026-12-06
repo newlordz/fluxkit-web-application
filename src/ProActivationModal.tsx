@@ -125,7 +125,7 @@ export default function ProActivationModal({
       sessionStorage.setItem("masterfilepro-post-auth-redirect", tool.id)
     }
     setErrorMessage(
-      `Please create an account or sign in first so your ${actionName} is permanently bound to your account.`,
+      `Please create an account or sign in first so your ${actionName} can be saved to your account.`,
     )
     if (onNavigate) {
       onNavigate("sign-up")
@@ -157,6 +157,7 @@ export default function ProActivationModal({
         tool: tool.id,
         amountInSubunits: subunits,
         currency: activeGateway.currency,
+        billing: isYearly ? "yearly" : "monthly",
       })
     } catch (error: any) {
       setLoading(null)
@@ -411,9 +412,9 @@ export default function ProActivationModal({
                       lineHeight: 1.5,
                     }}
                   >
-                    Please create an account or sign in first. This guarantees your
-                    paid Pro subscription and tool unlocks stay permanently bound
-                    to your account across all your devices and browsers.
+                    Please create an account or sign in first. Your Pro subscription
+                    and tool unlocks are saved to your account and available on every
+                    device you sign in on.
                   </div>
                 </div>
               </div>
@@ -510,7 +511,7 @@ export default function ProActivationModal({
                   fontWeight: 600,
                 }}
               >
-                Saved permanently to your account
+                Saved to your account
               </span>
             </div>
           )}
@@ -593,8 +594,8 @@ export default function ProActivationModal({
                   Dedicated monthly subscription for{" "}
                   <strong>{tool.name}</strong>.
                   {isYearly
-                    ? " Renews annually with 2 months free applied. Cancel anytime."
-                    : " Renews automatically every month on this date. Cancel anytime."}
+                    ? " One payment covers a full year of access, on every device you sign in on."
+                    : " One payment covers 30 days of access, on every device you sign in on."}
                 </p>
               </div>
               <div>

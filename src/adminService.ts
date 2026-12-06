@@ -247,6 +247,13 @@ export function getFormattedToolPrice(
   }
 }
 
+function proIsLive(user: UserAccount): boolean {
+  if (user.subscriptionTier !== "pro" || user.proStatus !== "active") return false
+  if (user.proExpiresAt === undefined || user.proExpiresAt === null) return true
+  const expiresAt = Date.parse(user.proExpiresAt)
+  return Number.isFinite(expiresAt) && expiresAt > Date.now()
+}
+
 export function canUserAccessTool(
   toolId: string,
   user: UserAccount | null,
@@ -261,7 +268,7 @@ export function canUserAccessTool(
   if (user.role === "admin" || user.role === "sub-admin") {
     return true
   }
-  if (user.subscriptionTier === "pro" && user.proStatus === "active") {
+  if (proIsLive(user)) {
     return true
   }
   if (
@@ -339,7 +346,7 @@ export function getToolPaymentStatus(
     }
   }
 
-  if (user.subscriptionTier === "pro" && user.proStatus === "active") {
+  if (proIsLive(user)) {
     return {
       isProTool: true,
       isUnlocked: true,

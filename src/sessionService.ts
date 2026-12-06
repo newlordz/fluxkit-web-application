@@ -15,6 +15,7 @@ export interface ServerSession {
     role: "admin" | "sub-admin" | "user"
     subscriptionTier: "standard" | "pro"
     proStatus: "none" | "pending" | "active"
+    proExpiresAt?: string | null
     unlockedTools: string[]
     provider: "email" | "google"
     emailVerified?: boolean

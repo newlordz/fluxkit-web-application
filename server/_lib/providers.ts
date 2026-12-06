@@ -160,6 +160,10 @@ export async function reserveApiCallForKey(
 /**
  * Reserve a provider call before any upload leaves the server. The transaction
  * lock makes the monthly quota and optional visitor cap hold under concurrency.
+ *
+ * One provider may hold several operator accounts. They drain in priority
+ * order, so a second account adds its own monthly quota to the pool instead of
+ * being ignored, and a reserved row's id tells the proxy which key to use.
  */
 export async function reserveApiCall(
   provider: string,
@@ -177,13 +181,54 @@ export async function reserveApiCall(
         `select id, monthly_quota
            from api_keys
           where provider = $1 and enabled
-          order by priority asc
-          limit 1`,
+          order by priority asc`,
         [provider],
       )
-      const key = keys[0]
-      if (!key) return { ok: false, reason: "unavailable" }
-      return reserveForKey(sql, key, tool, userId, options)
+      if (keys.length === 0) return { ok: false, reason: "unavailable" }
+
+      // The visitor cap is per tool, not per credential; counting it across the
+      // provider's accounts stops a second account from multiplying the cap.
+      if (options.since) {
+        const keyIds = keys.map((key) => key.id)
+        if (options.dailyLimit) {
+          const rows = await sql<{ used: number }>(
+            `select count(*)::int as used
+               from api_usage
+              where api_key_id = any($1::text[]) and user_id = $2 and created_at >= $3`,
+            [keyIds, userId, options.since],
+          )
+          if (Number(rows[0]?.used || 0) >= options.dailyLimit) {
+            return { ok: false, reason: "daily_limit", scope: "user" }
+          }
+        }
+        if (options.serviceDailyLimit) {
+          const rows = await sql<{ used: number }>(
+            `select count(*)::int as used
+               from api_usage
+              where api_key_id = any($1::text[]) and created_at >= $2`,
+            [keyIds, options.since],
+          )
+          if (Number(rows[0]?.used || 0) >= options.serviceDailyLimit) {
+            return { ok: false, reason: "daily_limit", scope: "service" }
+          }
+        }
+      }
+
+      for (const key of keys) {
+        const monthly = await sql<{ used: number }>(
+          `select count(*)::int as used
+             from api_usage
+            where api_key_id = $1 and created_at >= date_trunc('month', now())`,
+          [key.id],
+        )
+        const spent =
+          key.monthly_quota > 0 &&
+          Number(monthly[0]?.used || 0) >= key.monthly_quota
+        if (spent) continue
+        return reserveForKey(sql, key, tool, userId, options)
+      }
+
+      return { ok: false, reason: "quota_exhausted" }
     })
   } catch {
     return { ok: false, reason: "unavailable" }
@@ -259,7 +304,16 @@ export async function recordApiCall(
   try {
     await query(
       `insert into api_usage (api_key_id, tool, user_id, status)
-       select id, $2, $3, $4 from api_keys where provider = $1 order by priority asc limit 1`,
+       select k.id, $2, $3, $4
+         from api_keys k
+        where k.provider = $1 and k.enabled
+          and (k.monthly_quota = 0 or coalesce((
+                select count(*) from api_usage u
+                 where u.api_key_id = k.id
+                   and u.created_at >= date_trunc('month', now())
+              ), 0) < k.monthly_quota)
+        order by k.priority asc
+        limit 1`,
       [provider, tool, userId, status],
     )
   } catch {
@@ -275,13 +329,15 @@ export async function isProviderOutOfQuota(provider: string): Promise<boolean> {
                        where u.api_key_id = k.id and u.created_at >= date_trunc('month', now())), 0) as used
        from api_keys k
       where k.provider = $1 and k.enabled
-      order by k.priority asc
-      limit 1`,
+      order by k.priority asc`,
     [provider],
   )
-  const row = rows[0]
-  if (!row || !row.monthly_quota) return false
-  return row.used >= row.monthly_quota
+  if (rows.length === 0) return false
+  // A provider is only spent once every account sharing it is spent; an
+  // unlimited account (quota 0) keeps the pool open.
+  return rows.every(
+    (row) => Number(row.monthly_quota) > 0 && Number(row.used) >= Number(row.monthly_quota),
+  )
 }
 
 export async function countApiUsage(

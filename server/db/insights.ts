@@ -84,6 +84,17 @@ async function consumeInsightLimit(
 async function cleanExpiredInsights(sql: Sql): Promise<void> {
   await sql(`delete from funnel_events where created_at < now() - interval '90 days'`)
   await sql(`delete from product_feedback where created_at < now() - interval '90 days'`)
+  await sql(`delete from site_visits where created_at < now() - interval '90 days'`)
+}
+
+function lastThirtyDays(): string[] {
+  const today = new Date()
+  const days: string[] = []
+  for (let offset = 29; offset >= 0; offset -= 1) {
+    const day = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - offset))
+    days.push(day.toISOString().slice(0, 10))
+  }
+  return days
 }
 
 function noStore(res: ServerResponse) {
@@ -93,7 +104,7 @@ function noStore(res: ServerResponse) {
 function isMissingInsightsSchema(error: unknown): boolean {
   return (
     (error as any)?.code === "42P01" &&
-    /relation "(funnel_events|product_feedback|auth_rate_limits)" does not exist/i.test(String((error as any)?.message || ""))
+    /relation "(funnel_events|product_feedback|auth_rate_limits|site_visits)" does not exist/i.test(String((error as any)?.message || ""))
   )
 }
 
@@ -164,6 +175,16 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       transact(async (sql): Promise<Record<string, any>[]> =>
         sql(`select value from settings where key = 'feedback_triage' limit 1`),
       ).catch(() => []),
+      transact(async (sql): Promise<Record<string, any>[]> =>
+        sql(
+          `select to_char(created_at at time zone 'utc', 'YYYY-MM-DD') as day,
+                  count(*)::text as count
+             from site_visits
+            where created_at >= now() - interval '30 days'
+            group by 1
+            order by 1`,
+        ),
+      ).catch(() => []),
     ]).catch((error) => {
       if (isMissingInsightsSchema(error)) {
         json(res, 503, { ok: false, error: "Product insights are not configured on the primary database" })
@@ -174,7 +195,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     })
     if (insightsRows === null) return
 
-    const [toolRows, feedbackRows, feedbackToolRows, recentRows, triageRows] = insightsRows
+    const [toolRows, feedbackRows, feedbackToolRows, recentRows, triageRows, visitRows] = insightsRows
     const tools = toolRows.map((row) => {
       const opened = Number(row.opened)
       const results = Number(row.results)
@@ -223,15 +244,24 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         ? rawTriage
         : {}
 
+    const visitsByDay = lastThirtyDays().map((day) => {
+      const match = visitRows.find((row) => String(row.day) === day)
+      return { day, count: Number(match?.count || 0) }
+    })
+    const totalVisits = visitsByDay.reduce((sum, row) => sum + row.count, 0)
+
     return json(res, 200, {
       ok: true,
       periodDays: 30,
       generatedAt: new Date().toISOString(),
       totals: {
+        visits: totalVisits,
+        avgVisitsPerDay: Math.round((totalVisits / 30) * 10) / 10,
         ...totals,
         resultRate: totals.opened ? Math.round((totals.results / totals.opened) * 100) : 0,
         downloadRate: totals.results ? Math.round((totals.downloads / totals.results) * 100) : 0,
       },
+      visitsByDay,
       tools,
       feedback,
       feedbackByTool,
@@ -305,6 +335,15 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       const visitToken = await transact(async (sql) => {
         await consumeInsightLimit(sql, "visit", identity, 100)
         await consumeInsightLimit(sql, "visit-global", "global", 100_000)
+        // The visits table is newer than the token flow; a database awaiting its
+        // migration must still be able to issue tokens.
+        const [relation] = (await sql(`select to_regclass('site_visits') as name`)) as { name: string | null }[]
+        if (relation?.name) {
+          await sql(
+            `insert into site_visits (visit_id) values ($1) on conflict (visit_id) do nothing`,
+            [String((body as any).visitId)],
+          )
+        }
         return visitTokenFor(String((body as any).visitId), identity)
       })
       return json(res, 200, { ok: true, visitToken })

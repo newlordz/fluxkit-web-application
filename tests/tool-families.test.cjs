@@ -79,6 +79,27 @@ test("non-head members stay out of the catalog while heads stay in", () => {
   }
 })
 
+test("grouped card previews list every member in display order", () => {
+  assert.deepEqual(Array.from(families.toolCardPreviewIds("image-crop")), [
+    "image-crop",
+    "image-resize",
+    "passport-photo",
+    "image-convert",
+    "image-compressor",
+    "edit-image",
+  ])
+  assert.deepEqual(Array.from(families.toolCardPreviewIds("pdf-to-word")), [
+    "pdf-to-word",
+    "word-to-pdf",
+  ])
+  assert.deepEqual(Array.from(families.toolCardPreviewIds("merge-pdf")), [
+    "merge-pdf",
+    "split-pdf",
+    "merge-word",
+  ])
+  assert.deepEqual(Array.from(families.toolCardPreviewIds("zip")), [])
+})
+
 test("families and mirror pairs never share a tool", () => {
   for (const family of families.TOOL_FAMILIES) {
     for (const id of family.members) {

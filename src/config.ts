@@ -736,14 +736,14 @@ export const tools: Tool[] = [
   tool(
     "password",
     "PDF Lock Stamp & Unlock",
-    "Stamp a password lock and print/copy labels on a PDF, or remove them. Marking only: the file itself is not encrypted.",
+    "Encrypt a PDF with your password into a locked Masterfile Pro file that only this tool can reopen, or unlock a file you locked here.",
     "File tools",
     FileLock2,
     true,
     false,
     "purple",
     "lock",
-    "MARKING",
+    "ENCRYPTED",
   ),
   tool(
     "zip",

@@ -3,6 +3,8 @@
  * Every member keeps its own URL, tier and sitemap entry; only the catalog
  * surface merges, so search results for any member still land on the family.
  */
+import { converterMemberIds } from "./converterGroups"
+
 export interface ToolFamily {
   id: string
   label: string
@@ -143,4 +145,9 @@ export function isFamilyTail(toolId: string): boolean {
 
 export function familyMemberIds(toolId: string): readonly string[] {
   return FAMILY_BY_MEMBER.get(toolId)?.members ?? []
+}
+
+export function toolCardPreviewIds(toolId: string): readonly string[] {
+  const familyMembers = familyMemberIds(toolId)
+  return familyMembers.length ? familyMembers : converterMemberIds(toolId)
 }

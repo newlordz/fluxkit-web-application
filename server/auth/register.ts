@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http"
 import crypto from "node:crypto"
 import { cors, json, queryAuthoritative, readBody } from "../_lib/db.ts"
 import { createSession, createVerificationCode, generateSalt, hashPasswordScrypt } from "../_lib/auth.ts"
+import { serializeEntitlements } from "../_lib/entitlements.ts"
 import { isDisposableEmailAddress } from "../_lib/emailPolicy.ts"
 import { sendVerificationEmail, verificationMailConfigured } from "../_lib/mail.ts"
 
@@ -54,7 +55,8 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
     const { token, expiresAt } = await createSession(id)
     const [user] = await queryAuthoritative<any>(
-      `select id, email, name, role, subscription_tier, pro_status, unlocked_tools from users where id = $1`,
+      `select id, email, name, role, subscription_tier, pro_status, pro_expires_at,
+              unlocked_tools, unlock_expires_at from users where id = $1`,
       [id],
     )
 
@@ -84,9 +86,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         name: user.name,
         provider: "email",
         role: user.role,
-        subscriptionTier: user.subscription_tier,
-        proStatus: user.pro_status,
-        unlockedTools: user.unlocked_tools,
+        ...serializeEntitlements(user),
         emailVerified: false,
       },
     })

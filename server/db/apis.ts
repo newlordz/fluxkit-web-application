@@ -153,6 +153,66 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       })
     }
 
+    if (req.method === "DELETE") {
+      const actor = await requireAdmin(req)
+      if (!actor) return json(res, 401, { ok: false, error: "Administrator sign-in required" })
+      if (actor.role !== "admin") {
+        return json(res, 403, { ok: false, error: "Root administrator access is required to delete a provider." })
+      }
+
+      const body = await readBody(req, 64 * 1024)
+      const id = typeof body?.id === "string" ? body.id.trim() : ""
+      if (!id) return json(res, 400, { ok: false, error: "Invalid payload: id required" })
+
+      let outcome: "missing" | "builtin" | "deleted" = "missing"
+      let removedName = ""
+
+      await transact(async (sql) => {
+        const rows = await sql<{ provider: string; name: string }>(
+          `select provider, name from api_keys where id = $1 for update`,
+          [id],
+        )
+        if (rows.length === 0) return
+        // A built-in provider's first account is only ever disabled: deleting it
+        // would silently change failover behaviour the tools were designed
+        // around. Extra accounts of the same provider are the operator's own
+        // capacity and can be removed down to that last one.
+        if (rows[0].provider !== "custom") {
+          const siblings = await sql<{ count: number }>(
+            `select count(*)::int as count from api_keys where provider = $1`,
+            [rows[0].provider],
+          )
+          if (Number(siblings[0]?.count || 0) <= 1) {
+            outcome = "builtin"
+            return
+          }
+        }
+        await sql(`delete from api_keys where id = $1`, [id])
+        await sql(
+          `insert into audit_log (actor_user_id, action, target, metadata) values ($1, $2, $3, $4)`,
+          [actor.id, "api_pool.delete", "api_keys", JSON.stringify({ id, name: rows[0].name })],
+        )
+        outcome = "deleted"
+        removedName = rows[0].name
+      })
+
+      if (outcome === "missing") return json(res, 404, { ok: false, error: "That provider is not in the pool." })
+      if (outcome === "builtin") {
+        return json(res, 400, {
+          ok: false,
+          error: "This is the only account for that provider, so it can be disabled but not deleted.",
+        })
+      }
+
+      const rows = await query<PoolRow>(`${SELECT_POOL} order by k.priority asc`)
+      return json(res, 200, {
+        ok: true,
+        removedId: id,
+        message: `Removed ${removedName} from the pool.`,
+        apis: rows.map(toClientShape),
+      })
+    }
+
     return json(res, 405, { ok: false, error: "Method not allowed" })
   } catch (err: any) {
     console.error("API vault request failed", err)

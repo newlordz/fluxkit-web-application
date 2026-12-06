@@ -12,67 +12,7 @@ export type ApiRequest = IncomingMessage & { query?: Record<string, string>; bod
 // Postgres via the Supavisor transaction pooler: serverless instances open many
 // short-lived connections, so the pool stays tiny and queries are parameterised.
 let pool: Pool | null = null
-let fallbackPool: Pool | null = null
-let fallbackUntil = 0
-let wasInFallback = false
-const FALLBACK_TTL_MS = 60_000
 const supabaseCa = fs.readFileSync("server/certs/supabase-prod-ca-2021.crt", "utf8")
-
-export function isNeonHost(connectionString: string): boolean {
-  try {
-    return new URL(connectionString).hostname.endsWith(".neon.tech")
-  } catch {
-    return false
-  }
-}
-
-export async function queryNeonHttp<T = Record<string, any>>(
-  connectionString: string,
-  text: string,
-  params: any[] = [],
-): Promise<T[]> {
-  const host = new URL(connectionString).hostname
-  const res = await fetch(`https://${host}/sql`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Neon-Connection-String": connectionString,
-    },
-    body: JSON.stringify({ query: text, params }),
-    signal: AbortSignal.timeout(8000),
-  })
-  const data: any = await res.json().catch(() => ({}))
-  if (!res.ok) {
-    throw new Error(data?.message || `Neon HTTP SQL error (${res.status})`)
-  }
-  return (Array.isArray(data?.rows) ? data.rows : []) as T[]
-}
-
-function getFallbackPool(connectionString: string): Pool {
-  if (!fallbackPool) {
-    fallbackPool = new Pool({
-      connectionString,
-      ssl: { rejectUnauthorized: true },
-      max: 2,
-      idleTimeoutMillis: 8000,
-      connectionTimeoutMillis: 5000,
-    })
-    fallbackPool.on("error", () => {})
-  }
-  return fallbackPool
-}
-
-async function runOnFallbackQuery<T = Record<string, any>>(
-  fallbackUrl: string,
-  text: string,
-  params: any[] = [],
-): Promise<T[]> {
-  if (isNeonHost(fallbackUrl)) {
-    return queryNeonHttp<T>(fallbackUrl, text, params)
-  }
-  const res = await getFallbackPool(fallbackUrl).query(text, params)
-  return res.rows as T[]
-}
 
 function createPool(): Pool {
   const connectionString = process.env.SUPABASE_DB_URL
@@ -131,16 +71,9 @@ async function withStaleRetry<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
-function isWriteQuery(text: string): boolean {
-  return /^\s*(insert|update|delete|with\b[\s\S]*\b(insert|update|delete))\b/i.test(text)
-}
-
-function triggerBackgroundSync() {
-  import("./sync.ts")
-    .then(({ syncDatabases }) => syncDatabases())
-    .catch(() => {})
-}
-
+// One database, one ledger. A second copy that is not kept in step would serve
+// stale entitlements and silently split writes, so a dead primary fails loudly
+// and lets the caller show an honest "temporarily unavailable" instead.
 export async function queryAuthoritative<T = Record<string, any>>(text: string, params: any[] = []): Promise<T[]> {
   return withStaleRetry(async () => {
     const res = await getPool().query(text, params)
@@ -149,31 +82,10 @@ export async function queryAuthoritative<T = Record<string, any>>(text: string, 
 }
 
 export async function query<T = Record<string, any>>(text: string, params: any[] = []): Promise<T[]> {
-  const fallbackUrl = process.env.FALLBACK_DB_URL
-  if (fallbackUrl && Date.now() < fallbackUntil) {
-    return runOnFallbackQuery<T>(fallbackUrl, text, params)
-  }
-  try {
-    const rows = await withStaleRetry(async () => {
-      const res = await getPool().query(text, params)
-      return res.rows as T[]
-    })
-    if (fallbackUrl && wasInFallback) {
-      wasInFallback = false
-      triggerBackgroundSync()
-    } else if (fallbackUrl && isWriteQuery(text)) {
-      void runOnFallbackQuery(fallbackUrl, text, params).catch(() => {})
-    }
-    return rows
-  } catch (err) {
-    if (fallbackUrl && isStaleConnection(err)) {
-      const rows = await runOnFallbackQuery<T>(fallbackUrl, text, params)
-      fallbackUntil = Date.now() + FALLBACK_TTL_MS
-      wasInFallback = true
-      return rows
-    }
-    throw err
-  }
+  return withStaleRetry(async () => {
+    const res = await getPool().query(text, params)
+    return res.rows as T[]
+  })
 }
 
 type TransactionSql = <T = Record<string, any>>(text: string, params?: any[]) => Promise<T[]>

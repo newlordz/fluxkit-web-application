@@ -38,7 +38,9 @@ export interface AuthUser {
   role: "admin" | "sub-admin" | "user"
   subscription_tier: "standard" | "pro"
   pro_status: "none" | "pending" | "active"
+  pro_expires_at?: string | Date | null
   unlocked_tools: string[]
+  unlock_expires_at?: Record<string, string> | null
   must_reset_password: boolean
   email_verified: boolean
 }
@@ -82,7 +84,8 @@ async function scryptMatch(stored: string, password: string): Promise<boolean> {
 export async function findUserByEmail(email: string): Promise<UserCredential | null> {
   const rows = await queryAuthoritative<UserCredential>(
     `select id, email, name, avatar, provider, google_sub, role, subscription_tier, pro_status,
-            unlocked_tools, must_reset_password, (email_verified_at is not null) as email_verified,
+            pro_expires_at, unlocked_tools, unlock_expires_at,
+            must_reset_password, (email_verified_at is not null) as email_verified,
             password_salt, password_hash, failed_attempts, locked_until
        from users where email = $1 limit 1`,
     [email.trim().toLowerCase()],
@@ -135,7 +138,8 @@ export async function currentUser(req: IncomingMessage): Promise<AuthUser | null
   const hash = hashSessionToken(token)
   const rows = await queryAuthoritative<AuthUser>(
     `select u.id, u.email, u.name, u.provider, u.role, u.subscription_tier, u.pro_status,
-            u.unlocked_tools, u.must_reset_password, (u.email_verified_at is not null) as email_verified
+            u.pro_expires_at, u.unlocked_tools, u.unlock_expires_at,
+            u.must_reset_password, (u.email_verified_at is not null) as email_verified
        from sessions s
        join users u on u.id = s.user_id
       where s.token = $1 and s.revoked_at is null and s.expires_at > now()
@@ -170,7 +174,8 @@ export async function authenticatePassword(
   const cleanEmail = email.trim().toLowerCase()
   const result = await transact(async (sql) => {
     const [user] = await sql<UserCredential>(
-      `select id, email, name, provider, role, subscription_tier, pro_status, unlocked_tools,
+      `select id, email, name, provider, role, subscription_tier, pro_status,
+              pro_expires_at, unlocked_tools, unlock_expires_at,
               must_reset_password, (email_verified_at is not null) as email_verified,
               password_salt, password_hash, failed_attempts, locked_until
          from users where email = $1 for update`,

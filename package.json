@@ -12,14 +12,15 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
+    "db:backup": "node scripts/backup-db.mjs",
     "format": "oxfmt src",
-    "test": "node --require ./tests/sync-lazy.cjs --test tests/*.test.cjs",
-    "db:sync": "node scripts/sync-db.mjs"
+    "test": "node --require ./tests/sync-lazy.cjs --test tests/*.test.cjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.119.2",
     "jsqr": "^1.4.0",
     "jszip": "^3.10.2",
+    "lamejs": "^1.2.1",
     "lucide-react": "^1.71.0",
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "6.5.438",
@@ -38,6 +39,7 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
+    "fake-indexeddb": "^6.2.9",
     "oxfmt": "^0.2.0",
     "tailwindcss": "^4.3.5",
     "typescript": "^5.9.3",

@@ -82,6 +82,10 @@
       "destination": "/api/db?action=apis"
     },
     {
+      "source": "/api/db/backup",
+      "destination": "/api/db?action=backup"
+    },
+    {
       "source": "/api/db/gateways",
       "destination": "/api/db?action=gateways"
     },

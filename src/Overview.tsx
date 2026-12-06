@@ -31,6 +31,8 @@ import {
 } from "lucide-react"
 import { tools, brand, type Tool, type Category } from "./config"
 import { catalogTools, type CatalogTool } from "./toolCatalog"
+
+const MEMBER_TOOL_BY_ID = new Map(tools.map((tool) => [tool.id, tool]))
 import ToolBadgeIcon from "./ToolBadgeIcon"
 import MasterfileLogo from "./MasterfileLogo"
 import { isToolPro, getFormattedToolPrice } from "./adminService"
@@ -44,6 +46,19 @@ import {
 interface ActivityItem {
   name: string
   time: string
+}
+
+// Touch screens have no hover, so the chip's name label needs its own tap.
+const isTouchFirst = () =>
+  typeof window !== "undefined" &&
+  window.matchMedia?.("(hover: none)").matches === true
+
+type ChipTip = {
+  id: string
+  name: string
+  x: number
+  y: number
+  below: boolean
 }
 
 interface OverviewProps {
@@ -135,6 +150,20 @@ export default function Overview({
   const [activeSearchIndex, setActiveSearchIndex] = useState(0)
   const [activeTab, setActiveTab] = useState<TabCategory>("All")
   const [viewMode, setViewMode] = useState<"grid" | "compact">("grid")
+  const [chipTip, setChipTip] = useState<ChipTip | null>(null)
+  const chipTipTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const openChipTip = (tip: ChipTip, autoHide = false) => {
+    if (chipTipTimer.current) clearTimeout(chipTipTimer.current)
+    setChipTip(tip)
+    chipTipTimer.current = autoHide
+      ? setTimeout(() => setChipTip(null), 2600)
+      : null
+  }
+  const closeChipTip = () => {
+    if (chipTipTimer.current) clearTimeout(chipTipTimer.current)
+    chipTipTimer.current = null
+    setChipTip(null)
+  }
   const [isDragOver, setIsDragOver] = useState(false)
   const [stagedFile, setStagedFile] = useState<File | null>(
     () => initialStagedFile || null,
@@ -408,7 +437,7 @@ export default function Overview({
         {
           id: "password",
           name: "Protect / Unlock",
-          desc: "Password lock stamp and print/copy labels · marking, not encryption",
+          desc: "Password-encrypted lock that only Masterfile Pro can unlock",
           category: "edit" as const,
           badge: "Security",
         },
@@ -662,6 +691,15 @@ export default function Overview({
       return true // "All" tab
     })
   }, [activeTab, favorites])
+
+  // Starred tools shown as quick-search chips under the hero search bar
+  const starredTools = useMemo(
+    () =>
+      catalogTools.filter((t) =>
+        t.memberIds.some((id) => favorites.includes(id)),
+      ),
+    [favorites],
+  )
 
   const rankedSearchResults = useMemo(() => {
     const query = search.trim()
@@ -1010,29 +1048,28 @@ export default function Overview({
                 </div>
               </div>
             ) : (
-              /* Quick Search Chips */
+              /* Starred quick-search chips */
               <div className="search-quick-tags">
-                <span className="search-quick-label">POPULAR:</span>
-                {[
-                  { name: "Merge PDF", query: "merge" },
-                  { name: "Compress PDF", query: "compress" },
-                  { name: "PDF to Word", query: "word" },
-                  { name: "QR Generator", query: "qr" },
-                  { name: "Rotate PDF", query: "rotate" },
-                  { name: "Audio to Text", query: "audio" },
-                ].map((item) => (
-                  <button
-                    key={item.name}
-                    className="quick-filter-chip"
-                    onClick={() => {
-                      setSearch(item.query)
-                      setSearchFocused(true)
-                      searchInputRef.current?.focus()
-                    }}
-                  >
-                    {item.name}
-                  </button>
-                ))}
+                <span className="search-quick-label">STARRED:</span>
+                {starredTools.length > 0 ? (
+                  starredTools.map((tool) => (
+                    <button
+                      key={tool.id}
+                      className="quick-filter-chip"
+                      onClick={() => {
+                        setSearch(tool.name)
+                        setSearchFocused(true)
+                        searchInputRef.current?.focus()
+                      }}
+                    >
+                      {tool.name}
+                    </button>
+                  ))
+                ) : (
+                  <span className="search-quick-hint">
+                    Star a tool to pin it here.
+                  </span>
+                )}
               </div>
             )}
           </div>
@@ -1306,6 +1343,25 @@ export default function Overview({
           : modalElement
       })()}
 
+      {chipTip &&
+        mounted &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            className={`chip-tooltip${chipTip.below ? " is-below" : ""}`}
+            style={{
+              left: Math.min(
+                Math.max(chipTip.x, 132),
+                (window.innerWidth || 1024) - 132,
+              ),
+              top: chipTip.below ? chipTip.y + 8 : chipTip.y - 8,
+            }}
+          >
+            {chipTip.name}
+          </div>,
+          document.body,
+        )}
+
       {/* --- FILTER & CATEGORY TOOLBAR --- */}
       <div className="overview-toolbar">
         <div
@@ -1407,6 +1463,7 @@ export default function Overview({
         >
           {filteredTools.map((t) => {
             const isFav = t.memberIds.some((id) => favorites.includes(id))
+            const isMulti = t.memberIds.length > 1
             const colorClass = t.badgeColor
               ? `theme-${t.badgeColor}`
               : "theme-blue"
@@ -1424,12 +1481,146 @@ export default function Overview({
 
                   {/* Card Header */}
                   <div className="card-top-row">
-                    <ToolBadgeIcon
-                      type={t.badgeIconType}
-                      fallbackIcon={t.icon}
-                      color={t.badgeColor || "blue"}
-                      size={44}
-                    />
+                    {isMulti ? (
+                      <div
+                        className="member-rail"
+                        role="group"
+                        aria-label={`Includes ${t.memberIds
+                          .map((id) => MEMBER_TOOL_BY_ID.get(id)?.name)
+                          .filter(Boolean)
+                          .join(", ")}`}
+                      >
+                        {(() => {
+                          const maxVisible = 5
+                          const visibleIds =
+                            t.memberIds.length > maxVisible + 1
+                              ? t.memberIds.slice(0, maxVisible)
+                              : t.memberIds
+                          const hiddenIds = t.memberIds.slice(visibleIds.length)
+                          const hiddenNames = hiddenIds
+                            .map((id) => MEMBER_TOOL_BY_ID.get(id)?.name)
+                            .filter(Boolean)
+                            .join(", ")
+                          return (
+                            <>
+                              {visibleIds.map((id, index) => {
+                                const member = MEMBER_TOOL_BY_ID.get(id)
+                                if (!member) return null
+                                const isPrimary = id === t.id
+                                return (
+                                  <button
+                                    key={id}
+                                    type="button"
+                                    className={`member-chip${isPrimary ? " is-primary" : ""}`}
+                                    aria-label={`Open ${member.name}`}
+                                    style={
+                                      {
+                                        "--chip-index": index,
+                                      } as React.CSSProperties
+                                    }
+                                    onClick={(event) => {
+                                      event.stopPropagation()
+                                      if (isTouchFirst()) {
+                                        if (chipTip?.id !== member.id) {
+                                          const rect =
+                                            event.currentTarget.getBoundingClientRect()
+                                          const below = rect.top < 56
+                                          openChipTip(
+                                            {
+                                              id: member.id,
+                                              name: member.name,
+                                              x: rect.left + rect.width / 2,
+                                              y: below ? rect.bottom : rect.top,
+                                              below,
+                                            },
+                                            true,
+                                          )
+                                          return
+                                        }
+                                      }
+                                      closeChipTip()
+                                      navigate(member.id)
+                                    }}
+                                    onMouseEnter={(event) => {
+                                      if (isTouchFirst()) return
+                                      const rect =
+                                        event.currentTarget.getBoundingClientRect()
+                                      const below = rect.top < 56
+                                      openChipTip({
+                                        id: member.id,
+                                        name: member.name,
+                                        x: rect.left + rect.width / 2,
+                                        y: below ? rect.bottom : rect.top,
+                                        below,
+                                      })
+                                    }}
+                                    onMouseLeave={() => closeChipTip()}
+                                  >
+                                    <ToolBadgeIcon
+                                      type={member.badgeIconType}
+                                      fallbackIcon={member.icon}
+                                      color={member.badgeColor || "blue"}
+                                      size={isPrimary ? 44 : 26}
+                                    />
+                                  </button>
+                                )
+                              })}
+                              {hiddenIds.length > 0 && (
+                                <span
+                                  className="member-chip is-more"
+                                  style={
+                                    {
+                                      "--chip-index": visibleIds.length,
+                                    } as React.CSSProperties
+                                  }
+                                  onMouseEnter={(event) => {
+                                    if (isTouchFirst()) return
+                                    const rect =
+                                      event.currentTarget.getBoundingClientRect()
+                                    const below = rect.top < 56
+                                    openChipTip({
+                                      id: "more",
+                                      name: hiddenNames,
+                                      x: rect.left + rect.width / 2,
+                                      y: below ? rect.bottom : rect.top,
+                                      below,
+                                    })
+                                  }}
+                                  onClick={(event) => {
+                                    event.stopPropagation()
+                                    if (!isTouchFirst()) return
+                                    const rect =
+                                      event.currentTarget.getBoundingClientRect()
+                                    const below = rect.top < 56
+                                    openChipTip(
+                                      {
+                                        id: "more",
+                                        name: hiddenNames,
+                                        x: rect.left + rect.width / 2,
+                                        y: below ? rect.bottom : rect.top,
+                                        below,
+                                      },
+                                      true,
+                                    )
+                                  }}
+                                  onMouseLeave={() => closeChipTip()}
+                                  aria-hidden="true"
+                                >
+                                  +{hiddenIds.length}
+                                </span>
+                              )}
+                            </>
+                          )
+                        })()}
+                      </div>
+                    ) : (
+                      <ToolBadgeIcon
+                        type={t.badgeIconType}
+                        fallbackIcon={t.icon}
+                        color={t.badgeColor || "blue"}
+                        size={44}
+                      />
+                    )}
 
                     <div className="card-header-actions">
                       {isToolPro(t.id) ? (
@@ -1442,12 +1633,12 @@ export default function Overview({
                             ? ""
                             : ` · ${getFormattedToolPrice(t.id, undefined, "month")}`}
                         </span>
-                      ) : (
+                      ) : !isMulti ? (
                         <span className="card-format-tag card-free-pill">
                           FREE
                         </span>
-                      )}
-                      {t.formatBadge && (
+                      ) : null}
+                      {t.formatBadge && !isMulti && (
                         <span className="card-format-tag card-badge-pill">
                           {t.formatBadge}
                         </span>

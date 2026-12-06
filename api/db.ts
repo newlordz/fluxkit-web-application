@@ -2,6 +2,7 @@ import type { ServerResponse } from "node:http"
 import { cors, json, type ApiRequest } from "../server/_lib/db.ts"
 import admin from "../server/db/admin.ts"
 import apis from "../server/db/apis.ts"
+import backup from "../server/db/backup.ts"
 import esign from "../server/db/esign.ts"
 import gateways from "../server/db/gateways.ts"
 import insights from "../server/db/insights.ts"
@@ -19,6 +20,7 @@ type DbHandler = (req: ApiRequest, res: ServerResponse) => Promise<unknown>
 const HANDLERS: Record<string, DbHandler> = {
   admin,
   apis,
+  backup,
   esign,
   gateways,
   insights,

@@ -286,14 +286,14 @@ export interface SignRequestEmailInput {
 export async function sendSignRequestEmail(input: SignRequestEmailInput): Promise<boolean> {
   const sender = escapeHtml(input.senderName || "A MasterfilePro user")
   const document = escapeHtml(input.documentName)
-  const signer = escapeHtml(input.signerName)
+  const signer = escapeHtml(input.signerName.trim())
   const link = escapeHtml(input.link)
   const expires = escapeHtml(input.expiresAt)
   return sendTransactional({
     to: input.to,
     subject: `${input.senderName || "A MasterfilePro user"} sent you a document to sign`,
     html:
-      `<p>Hello ${signer},</p>` +
+      `<p>Hello${signer ? ` ${signer}` : ""},</p>` +
       `<p>${sender} has asked you to review and sign <strong>${document}</strong>.</p>` +
       `<p><a href="${link}" style="display:inline-block;padding:10px 18px;background:#0f766e;color:#fff;border-radius:8px;text-decoration:none">Review and sign</a></p>` +
       `<p>This link is personal to you and expires on ${expires}. If you were not expecting it, you can ignore this email.</p>`,

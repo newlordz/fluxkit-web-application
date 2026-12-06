@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http"
 import crypto from "node:crypto"
 import { cors, json, queryAuthoritative, readBody } from "../_lib/db.ts"
 import { createSession, findUserByEmail } from "../_lib/auth.ts"
+import { serializeEntitlements } from "../_lib/entitlements.ts"
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   cors(req, res)
@@ -98,9 +99,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         avatar: user.avatar ?? undefined,
         provider: "google",
         role: user.role,
-        subscriptionTier: user.subscription_tier,
-        proStatus: user.pro_status,
-        unlockedTools: user.unlocked_tools,
+        ...serializeEntitlements(user),
         emailVerified: true,
       },
     })

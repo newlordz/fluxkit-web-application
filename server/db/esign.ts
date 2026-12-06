@@ -99,11 +99,29 @@ function validPlacements(value: unknown, pageCount: number, signerIds: Set<strin
     const xPct = Number((item as any).xPct)
     const yPct = Number((item as any).yPct)
     const signerId = String((item as any).signerId || "")
+    const widthPct = Number((item as any).widthPct)
+    const heightPct = Number((item as any).heightPct)
     if (!FIELD_TYPES.includes(type)) return []
     if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= pageCount) return []
     if (!Number.isFinite(xPct) || !Number.isFinite(yPct) || xPct < 0 || yPct < 0 || xPct > 1 || yPct > 1) return []
     if (!signerIds.has(signerId)) return []
-    out.push({ id: String((item as any).id || requestId()), signerId, pageIndex, type, xPct, yPct })
+    const sized =
+      Number.isFinite(widthPct) &&
+      Number.isFinite(heightPct) &&
+      widthPct > 0 &&
+      heightPct > 0 &&
+      widthPct <= 1 &&
+      heightPct <= 1
+    out.push({
+      id: String((item as any).id || requestId()),
+      signerId,
+      pageIndex,
+      type,
+      xPct,
+      yPct,
+      ...(sized ? { widthPct, heightPct } : {}),
+      ...((item as any).showCaption === false ? { showCaption: false } : {}),
+    })
   }
   return out
 }
@@ -193,7 +211,7 @@ async function finalizeRequest(id: string): Promise<boolean> {
       void sendSignCompleteEmail({
         to: owner.email,
         documentName: request.document_name,
-        signerNames: signers.map((signer) => signer.name),
+        signerNames: signers.map((signer) => signer.name || signer.email),
         link: `${publicOrigin({ headers: {} } as ApiRequest)}/tools/sign-pdf`,
       }).catch(() => {})
     }
@@ -236,8 +254,8 @@ async function createRequest(req: ApiRequest, res: ServerResponse, body: any) {
     const oldId = String(raw?.id || "")
     const name = String(raw?.name || "").trim().slice(0, 120)
     const email = String(raw?.email || "").trim().toLowerCase()
-    if (!oldId || !name || !EMAIL_PATTERN.test(email)) {
-      return json(res, 400, { ok: false, error: "Every signer needs a name and a valid email address." })
+    if (!oldId || !EMAIL_PATTERN.test(email)) {
+      return json(res, 400, { ok: false, error: "Every signer needs a valid email address." })
     }
     if (emails.has(email)) return json(res, 400, { ok: false, error: "Each signer needs a different email address." })
     emails.add(email)

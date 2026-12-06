@@ -17,6 +17,8 @@ import SignStudio from "./SignStudio"
 
 import { isPassportImageFile } from "./passportPhoto"
 
+import { resolvePdfLockFiles } from "./pdfLockFiles"
+
 import { isEditableImageFile } from "./imageEditing"
 
 import {
@@ -1009,7 +1011,7 @@ export default function ToolPage({
 
   initialFiles?: File[]
 
-  navigate?: (id: string) => void
+  navigate?: (id: string, initialFiles?: File[]) => void
 
   currentUser?: UserAccount | null
 }) {
@@ -2338,6 +2340,12 @@ export default function ToolPage({
       return ".pdf,application/pdf"
     }
 
+    if (id === "password") {
+      return optionA === "unlock"
+        ? ".pdf,.mfpro,application/pdf,application/octet-stream"
+        : ".pdf,application/pdf"
+    }
+
     if (id === "word-to-pdf" || id === "merge-word") {
       return ".docx,.doc,.txt,text/plain,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword"
     }
@@ -2435,6 +2443,11 @@ export default function ToolPage({
       return
     }
 
+    if (tool.id === "password" && incoming.length !== 1) {
+      setError("Choose exactly one PDF or Masterfile Pro locked file.")
+      return
+    }
+
     const accepted: File[] = []
 
     const errors: string[] = []
@@ -2453,8 +2466,6 @@ export default function ToolPage({
       "rotate-pdf",
 
       "watermark",
-
-      "password",
 
       "sign-pdf",
 
@@ -2480,6 +2491,12 @@ export default function ToolPage({
           (file.type && file.type !== "application/pdf"))
       ) {
         errors.push(`${file.name}: only PDF files are supported.`)
+      } else if (tool.id === "password") {
+        const selection = resolvePdfLockFiles(optionA === "unlock" ? "unlock" : "lock", [file])
+
+        accepted.push(...selection.accepted)
+
+        errors.push(...selection.errors)
       } else if (
         tool.id === "merge-word" &&
         !/\.(docx|doc|txt)$/i.test(file.name) &&
@@ -2514,7 +2531,7 @@ export default function ToolPage({
     }
 
     setFiles((current) =>
-      ["image-to-excel", "image-crop", "image-resize", "passport-photo"].includes(tool.id)
+      ["image-to-excel", "image-crop", "image-resize", "passport-photo", "password"].includes(tool.id)
         ? accepted
         : [...current, ...accepted],
     )
@@ -4689,7 +4706,7 @@ export default function ToolPage({
       ) : tool.id === "bulk-letters" ? (
         <BulkLettersStudio onComplete={onComplete} currentUser={currentUser} />
       ) : tool.id === "sign-pdf" ? (
-        <SignStudio onComplete={onComplete} initialFile={files[0]} signedIn={Boolean(currentUser)} />
+        <SignStudio onComplete={onComplete} initialFile={files[0]} signedIn={Boolean(currentUser)} navigate={navigate} />
       ) : tool.id === "export-pdf" ? (
         <div className="panel" style={{ padding: "28px", maxWidth: "920px" }}>
           <h2 style={{ marginBottom: "8px" }}>Export your PDF</h2>
@@ -9761,12 +9778,45 @@ export default function ToolPage({
                           setOptionB("")
                         }}
                       >
-                        <option value="lock">Add Lock Stamp &amp; Labels</option>
+                        <option value="lock">Lock &amp; Encrypt PDF</option>
                         <option value="unlock">
-                          Remove Lock Stamp
+                          Unlock a Masterfile Pro File
                         </option>
                       </select>
                     </label>
+                    {optionA === "unlock" && (
+                      <div
+                        role="note"
+                        style={{
+                          display: "flex",
+                          gap: 8,
+                          alignItems: "flex-start",
+                          marginTop: 12,
+                          padding: "10px 12px",
+                          borderRadius: 8,
+                          border: "1px solid var(--border)",
+                          background: "var(--subtle)",
+                          color: "var(--muted)",
+                          fontSize: 11.5,
+                          lineHeight: 1.6,
+                        }}
+                      >
+                        <TriangleAlert
+                          size={15}
+                          style={{
+                            color: "var(--warn-ink)",
+                            flexShrink: 0,
+                            marginTop: 1,
+                          }}
+                        />
+                        <span>
+                          Unlocking only works on files that Masterfile Pro
+                          encrypted. PDFs locked by other apps or with their own
+                          password can't be opened here, and a forgotten
+                          password cannot be recovered.
+                        </span>
+                      </div>
+                    )}
                     {optionA === "unlock" ? (
                       <label style={{ marginTop: "12px" }}>
                         Document Password
@@ -9930,9 +9980,9 @@ export default function ToolPage({
                       </div>
                     )}
                     <p className="processing-location-note">
-                      This stamps a password marker and restriction labels into
-                      the PDF. Readers still open the file without the password:
-                      it is marking, not encryption.
+                      Your PDF is encrypted into a locked .mfpro file that only
+                      Masterfile Pro can reopen. Keep the password safe: it
+                      cannot be recovered or reset.
                     </p>
                   </>
                 )}
@@ -11705,8 +11755,8 @@ export default function ToolPage({
                                     ? "Stamp Signature on PDF"
                                     : tool.id === "password"
                                       ? optionA === "unlock"
-                                        ? "Remove Lock Stamp"
-                                        : "Add Lock Stamp"
+                                        ? "Unlock File"
+                                        : "Lock & Encrypt"
                                       : tool.id === "text-pdf"
                                         ? "Generate PDF"
                                         : tool.id === "markdown-pdf"

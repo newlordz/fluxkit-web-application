@@ -4,6 +4,7 @@ import App from "./App"
 import Notifications from "./Notifications"
 import ErrorBoundary from "./ErrorBoundary"
 import { migrateLegacyBrandStorage } from "./brandMigration"
+import { recordSiteVisit } from "./privacyTelemetry"
 import "./index.css"
 
 function bootstrap() {
@@ -24,3 +25,4 @@ function bootstrap() {
 const migration = migrateLegacyBrandStorage().catch(() => undefined)
 const deadline = new Promise((resolve) => setTimeout(resolve, 4000))
 Promise.race([migration, deadline]).then(bootstrap)
+recordSiteVisit()

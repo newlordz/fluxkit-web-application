@@ -1,4 +1,5 @@
-import { lazy, Suspense, useEffect, useState, useRef, useMemo } from "react"
+import { lazy, Suspense, useEffect, useState, useRef, useMemo, type CSSProperties } from "react"
+import { createPortal } from "react-dom"
 
 import {
   Activity,
@@ -52,6 +53,7 @@ import {
 } from "./config"
 
 import {
+  converterDirectionLabel,
   converterGroupFor,
   converterMemberIds,
   isConverterTail,
@@ -61,6 +63,7 @@ import {
   familyMemberIds,
   isFamilyTail,
   isSameFamilySwitch,
+  toolCardPreviewIds,
   toolFamilyFor,
   type ToolFamily,
 } from "./toolFamilies"
@@ -124,6 +127,12 @@ import QuickFeedback from "./QuickFeedback"
 
 import { GoogleIcon } from "./GoogleAuth"
 import { verifyLivePaystackPayment } from "./paymentIntegrationService"
+import {
+  clearPendingPayment,
+  loadPendingPayment,
+  recordPendingAttempt,
+  savePendingPayment,
+} from "./pendingPayment"
 import {
   pageFromLocation,
   pageFromPath,
@@ -252,6 +261,19 @@ function getToolThemeClass(tool: Tool) {
   return "theme-blue"
 }
 
+// Touch screens have no hover, so the chip's name label needs its own tap.
+const isTouchFirst = () =>
+  typeof window !== "undefined" &&
+  window.matchMedia?.("(hover: none)").matches === true
+
+type ChipTip = {
+  id: string
+  name: string
+  x: number
+  y: number
+  below: boolean
+}
+
 function ToolCard({
   tool,
 
@@ -275,6 +297,21 @@ function ToolCard({
 }) {
   const payStatus = getToolPaymentStatus(tool.id, currentUser)
 
+  const [chipTip, setChipTip] = useState<ChipTip | null>(null)
+  const chipTipTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const openChipTip = (tip: ChipTip, autoHide = false) => {
+    if (chipTipTimer.current) clearTimeout(chipTipTimer.current)
+    setChipTip(tip)
+    chipTipTimer.current = autoHide
+      ? setTimeout(() => setChipTip(null), 2600)
+      : null
+  }
+  const closeChipTip = () => {
+    if (chipTipTimer.current) clearTimeout(chipTipTimer.current)
+    chipTipTimer.current = null
+    setChipTip(null)
+  }
+
   const href = pathForPage(tool.id) || `/#${tool.id}`
 
   return (
@@ -294,12 +331,89 @@ function ToolCard({
       }}
     >
       <div className="tool-card-top">
-        <ToolBadgeIcon
-          type={tool.badgeIconType}
-          fallbackIcon={tool.icon}
-          color={tool.badgeColor || "blue"}
-          size={38}
-        />
+        {(() => {
+          const previewIds = toolCardPreviewIds(tool.id)
+          if (!previewIds.length) {
+            return (
+              <ToolBadgeIcon
+                type={tool.badgeIconType}
+                fallbackIcon={tool.icon}
+                color={tool.badgeColor || "blue"}
+                size={42}
+              />
+            )
+          }
+          return (
+            <div
+              className="member-rail tool-card-cluster"
+              role="group"
+              aria-label={`Includes ${previewIds
+                .map((id) => converterDirectionLabel(tools.find((item) => item.id === id)?.name ?? id))
+                .join(", ")}`}
+            >
+              {previewIds.map((id, index) => {
+                const member = tools.find((item) => item.id === id)
+                if (!member) return null
+                const label = converterDirectionLabel(member.name)
+                const isPrimary = id === tool.id
+                return (
+                  <span
+                    key={id}
+                    className={`member-chip tool-card-chip${isPrimary ? " is-primary" : ""}`}
+                    style={{ "--chip-index": index } as CSSProperties}
+                    onClick={(event) => {
+                      // The chip sits inside the card's <a>; without this the
+                      // browser would also follow the card's href.
+                      event.preventDefault()
+                      event.stopPropagation()
+                      if (isTouchFirst()) {
+                        if (chipTip?.id !== member.id) {
+                          const rect =
+                            event.currentTarget.getBoundingClientRect()
+                          const below = rect.top < 56
+                          openChipTip(
+                            {
+                              id: member.id,
+                              name: label,
+                              x: rect.left + rect.width / 2,
+                              y: below ? rect.bottom : rect.top,
+                              below,
+                            },
+                            true,
+                          )
+                          return
+                        }
+                      }
+                      closeChipTip()
+                      navigate(member.id)
+                    }}
+                    onMouseEnter={(event) => {
+                      if (isTouchFirst()) return
+                      const rect = event.currentTarget.getBoundingClientRect()
+                      const below = rect.top < 56
+                      openChipTip({
+                        id: member.id,
+                        name: label,
+                        x: rect.left + rect.width / 2,
+                        y: below ? rect.bottom : rect.top,
+                        below,
+                      })
+                    }}
+                    onMouseLeave={() => closeChipTip()}
+                    aria-hidden="true"
+                  >
+                    <ToolBadgeIcon
+                      type={member.badgeIconType}
+                      fallbackIcon={member.icon}
+                      color={member.badgeColor || "blue"}
+                      size={isPrimary ? 38 : 22}
+                    />
+                  </span>
+                )
+              })}
+            </div>
+          )
+        })()}
         <ArrowUpRight className="card-arrow" size={19} />
       </div>
       <h3>
@@ -424,8 +538,56 @@ function ToolCard({
           </span>
         </span>
       </span>
+      {chipTip &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            className={`chip-tooltip${chipTip.below ? " is-below" : ""}`}
+            style={{
+              left: Math.min(
+                Math.max(chipTip.x, 132),
+                (window.innerWidth || 1024) - 132,
+              ),
+              top: chipTip.below ? chipTip.y + 8 : chipTip.y - 8,
+            }}
+          >
+            {chipTip.name}
+          </div>,
+          document.body,
+        )}
     </a>
   )
+}
+
+// Both the URL return and the saved-reference retry adopt the same server payload.
+function adoptVerifiedPayment(payment: any): boolean {
+  if (!payment?.user) return false
+
+  const existing = getCurrentUser()
+
+  const verified: UserAccount = {
+    id: payment.user.id,
+    email: payment.user.email,
+    name: payment.user.name,
+    avatar: existing?.avatar,
+    provider: existing?.provider || "email",
+    role: payment.user.role,
+    subscriptionTier: payment.user.subscriptionTier,
+    proStatus: payment.user.proStatus,
+    proExpiresAt: payment.user.proExpiresAt ?? null,
+    unlockedTools: payment.user.unlockedTools || [],
+    createdAt: existing?.createdAt || new Date().toISOString(),
+    lastLoginAt: new Date().toISOString(),
+  }
+
+  saveRegisteredAccounts([
+    ...getRegisteredAccounts().filter((account) => account.id !== verified.id),
+    verified,
+  ])
+
+  saveCurrentUser(verified)
+
+  return true
 }
 
 export default function App() {
@@ -619,29 +781,23 @@ export default function App() {
     const reference = params.get("reference") || params.get("trxref")
     if (!reference) return
 
+    // Saved before verifying: the URL reference is stripped below, so a failed
+    // verification needs this record to retry on the next load.
+    savePendingPayment(reference)
+
     let cancelled = false
     void verifyLivePaystackPayment(reference)
       .then((payment) => {
-        if (cancelled || !payment?.user) return
-        const existing = getCurrentUser()
-        const verified: UserAccount = {
-          id: payment.user.id,
-          email: payment.user.email,
-          name: payment.user.name,
-          avatar: existing?.avatar,
-          provider: existing?.provider || "email",
-          role: payment.user.role,
-          subscriptionTier: payment.user.subscriptionTier,
-          proStatus: payment.user.proStatus,
-          unlockedTools: payment.user.unlockedTools || [],
-          createdAt: existing?.createdAt || new Date().toISOString(),
-          lastLoginAt: new Date().toISOString(),
+        if (cancelled) return
+        clearPendingPayment()
+        // Settled by the webhook while the tab was closed: refresh entitlements
+        // rather than claiming a failure.
+        if (payment?.status === "already-settled") {
+          void reconcileSessionWithServer().catch(() => null)
+          notify("Payment received. Your purchase is already active.", "success")
+          return
         }
-        saveRegisteredAccounts([
-          ...getRegisteredAccounts().filter((account) => account.id !== verified.id),
-          verified,
-        ])
-        saveCurrentUser(verified)
+        if (!adoptVerifiedPayment(payment)) return
         notify("Payment verified. Your purchase is now active.", "success")
       })
       .catch((error: any) => {
@@ -655,6 +811,40 @@ export default function App() {
       cancelled = true
     }
   }, [notify])
+
+  // Retries a saved reference from an earlier load whose browser verification failed.
+  // The webhook normally settles first; this keeps a second chance for the buyer.
+  useEffect(() => {
+    if (!sessionReady || !currentUser) return
+
+    const params = new URLSearchParams(window.location.search)
+    if (params.get("reference") || params.get("trxref")) return
+
+    const pending = loadPendingPayment()
+    if (!pending) return
+
+    let cancelled = false
+    recordPendingAttempt()
+    void verifyLivePaystackPayment(pending.reference)
+      .then((payment) => {
+        if (cancelled) return
+        clearPendingPayment()
+        if (payment?.status === "already-settled") {
+          void reconcileSessionWithServer().catch(() => null)
+          notify("Payment received. Your purchase is already active.", "success")
+          return
+        }
+        if (!adoptVerifiedPayment(payment)) return
+        notify("Payment verified. Your purchase is now active.", "success")
+      })
+      .catch(() => {
+        // Keep the record for the next load; the webhook may settle it first.
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [sessionReady, currentUser, notify])
 
   useEffect(() => {
     const handleCurr = (e: any) => {
@@ -1274,24 +1464,12 @@ export default function App() {
             {collapsed ? (
               <MasterfileLogo variant="icon" size="sm" height={28} />
             ) : (
-              <>
-                <MasterfileLogo
-                  variant="full"
-                  size="md"
-                  height={30}
-                  theme={theme === "light" ? "light" : "dark"}
-                />
-                <span
-                  className="workspace-badge"
-                  style={{ marginLeft: "auto" }}
-                >
-                  {isAdmin
-                    ? currentUser?.role === "sub-admin"
-                      ? "SUB-ADMIN"
-                      : "ADMIN"
-                    : "WORKSPACE"}
-                </span>
-              </>
+              <MasterfileLogo
+                variant="full"
+                size="md"
+                height={30}
+                theme={theme === "light" ? "light" : "dark"}
+              />
             )}
           </button>
           <button

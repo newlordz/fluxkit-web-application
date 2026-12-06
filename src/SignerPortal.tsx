@@ -116,8 +116,10 @@ export default function SignerPortal({ token }: { token: string }) {
     const canvas = padRef.current
     if (!canvas) return
     const dpr = window.devicePixelRatio || 1
-    canvas.width = Math.round(360 * dpr)
-    canvas.height = Math.round(120 * dpr)
+    // Match the bitmap to the rendered pad so a point on screen maps 1:1.
+    const rect = canvas.getBoundingClientRect()
+    canvas.width = Math.round((rect.width || 360) * dpr)
+    canvas.height = Math.round((rect.height || 120) * dpr)
     const ctx = canvas.getContext("2d")
     if (ctx) {
       ctx.lineCap = "round"
@@ -130,8 +132,13 @@ export default function SignerPortal({ token }: { token: string }) {
     const canvas = padRef.current
     if (!canvas) return null
     const rect = canvas.getBoundingClientRect()
-    const scale = rect.width ? canvas.width / rect.width : 1
-    return { x: (event.clientX - rect.left) * scale, y: (event.clientY - rect.top) * scale, scale }
+    const scaleX = rect.width ? canvas.width / rect.width : 1
+    const scaleY = rect.height ? canvas.height / rect.height : 1
+    return {
+      x: (event.clientX - rect.left) * scaleX,
+      y: (event.clientY - rect.top) * scaleY,
+      scale: (scaleX + scaleY) / 2,
+    }
   }
 
   async function submit() {
@@ -195,8 +202,8 @@ export default function SignerPortal({ token }: { token: string }) {
           <Check size={30} />
           <h1>Signature received</h1>
           <p>
-            Thanks{session ? `, ${session.signer.name}` : ""}. {session?.documentName ?? "The document"} has been
-            recorded and the sender will be notified when everyone has signed.
+            Thanks{session?.signer.name ? `, ${session.signer.name}` : ""}. {session?.documentName ?? "The document"} has
+            been recorded and the sender will be notified when everyone has signed.
           </p>
           <p className="ss-note">You can close this page.</p>
         </div>
@@ -204,9 +211,7 @@ export default function SignerPortal({ token }: { token: string }) {
         <>
           <div className="ss-portal-card">
             <h1>{session.documentName}</h1>
-            <p>
-              {session.signer.name} · {session.signer.email}
-            </p>
+            <p>{[session.signer.name, session.signer.email].filter(Boolean).join(" · ") || "Signing on this device"}</p>
             <p className="ss-note">
               Review the pages below, fill in your fields, then sign. This link expires{" "}
               {new Date(session.expiresAt).toLocaleDateString()}.
@@ -232,8 +237,8 @@ export default function SignerPortal({ token }: { token: string }) {
                       style={{
                         left: `${field.xPct * 100}%`,
                         top: `${field.yPct * 100}%`,
-                        width: `${(FIELD_SIZES[field.type].width / page.width) * 100}%`,
-                        height: `${(FIELD_SIZES[field.type].height / page.height) * 100}%`,
+                        width: `${(field.widthPct ?? FIELD_SIZES[field.type].width / page.width) * 100}%`,
+                        height: `${(field.heightPct ?? FIELD_SIZES[field.type].height / page.height) * 100}%`,
                       }}
                       title={FIELD_TAGS[field.type]}
                     >

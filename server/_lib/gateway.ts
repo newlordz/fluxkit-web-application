@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http"
 import { consumeAuthRateLimit, requireActiveUser, type AuthUser } from "./auth.ts"
 import { json, queryAuthoritative, readBody } from "./db.ts"
+import { proIsActive, unlockIsActive } from "./entitlements.ts"
 import { isProviderOutOfQuota } from "./providers.ts"
 
 // A 25 MB document becomes ~34 MB of JSON once base64-encoded, which is the
@@ -23,10 +24,7 @@ export async function requireToolAccess(
   try {
     const [tool] = await queryAuthoritative<{ tier: string }>(`select tier from tools where key = $1`, [toolId])
     const requiresPro = (tool?.tier || "standard") === "pro"
-    const entitled =
-      !requiresPro ||
-      (user.subscription_tier === "pro" && user.pro_status === "active") ||
-      user.unlocked_tools?.includes(toolId)
+    const entitled = !requiresPro || proIsActive(user) || unlockIsActive(user, toolId)
     if (entitled) return true
   } catch {
     json(res, 503, {

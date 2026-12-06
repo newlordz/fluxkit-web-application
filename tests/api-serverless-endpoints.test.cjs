@@ -663,10 +663,122 @@ test("API Paystack: a verified caller-owned charge grants the purchased entitlem
   assert.equal(res._getData().customer, undefined)
   const unlock = s.calls.find((c) => /array_append\(unlocked_tools/i.test(c.sql))
   assert.ok(unlock, "the tool unlock is written server-side")
-  assert.deepEqual(JSON.parse(JSON.stringify(unlock.params)), [BUYER.id, "pdf-to-word"])
+  assert.deepEqual(JSON.parse(JSON.stringify(unlock.params)), [BUYER.id, "pdf-to-word", "30 days"])
   const update = s.calls.find((c) => /update payments set status = 'success'/i.test(c.sql))
-  assert.match(update.sql, /user_id = \$4/)
-  assert.equal(update.params[3], BUYER.id)
+  assert.match(update.sql, /user_id = \$3/)
+  assert.equal(update.params[2], BUYER.id)
+})
+
+test("API Paystack: a yearly checkout cannot be started at the monthly price", async () => {
+  const { s, stubs } = paystackStubs({ user: BUYER, prices: PRICED })
+  const handler = loadHandler("api/paystack.ts", stubs)
+  const net = stubOutboundFetch()
+
+  try {
+    const { req, res } = createMockReqRes({
+      method: "POST",
+      body: { amount: 2495, tool: "pdf-to-word", currency: "USD", billing: "yearly" },
+    })
+    await handler(req, res)
+
+    assert.equal(res._getStatus(), 400)
+    assert.match(res._getData().message, /yearly price/)
+    assert.deepEqual(net.seen, [], "five months of payment never opens a yearly checkout")
+  } finally {
+    net.restore()
+  }
+
+  assert.equal(
+    s.calls.filter((c) => /insert into payments/i.test(c.sql)).length,
+    0,
+    "and nothing is booked in the ledger",
+  )
+})
+
+test("API Paystack: the payment row records the billing cycle", async () => {
+  const { s, stubs } = paystackStubs({ user: BUYER, prices: PRICED })
+  const handler = loadHandler("api/paystack.ts", stubs, {
+    fetch: async () => ({
+      status: 200,
+      json: async () => ({
+        status: true,
+        data: { reference: "ref_yearly", authorization_url: "https://checkout.paystack.com/y" },
+      }),
+    }),
+  })
+
+  const { req, res } = createMockReqRes({
+    method: "POST",
+    body: { amount: 4990, tool: "pdf-to-word", currency: "USD", billing: "yearly" },
+  })
+  await handler(req, res)
+
+  assert.equal(res._getStatus(), 200)
+  const insert = s.calls.find((c) => /insert into payments/i.test(c.sql))
+  assert.ok(insert, "the ledger row is written")
+  const metadata = JSON.parse(insert.params[6])
+  assert.equal(metadata.billing, "yearly")
+  assert.equal(metadata.plannedPriceUsd, 4.99)
+})
+
+test("API Paystack: an explicit yearly purchase grants a full year", async () => {
+  const paymentRows = [{
+    user_id: BUYER.id,
+    email: BUYER.email,
+    amount: 49.9,
+    currency: "USD",
+    tool: "pdf-to-word",
+    status: "pending",
+    metadata: { billing: "yearly", plannedPriceUsd: 4.99 },
+  }]
+  const { s, stubs } = paystackStubs({ user: BUYER, prices: PRICED, paymentRows })
+  const handler = loadHandler("api/paystack.ts", stubs, {
+    fetch: async () => ({
+      status: 200,
+      json: async () => ({
+        status: true,
+        data: { status: "success", amount: 4990, currency: "USD", reference: "ref_paid_1", customer: { email: BUYER.email } },
+      }),
+    }),
+  })
+
+  const { req, res } = createMockReqRes({ method: "GET", query: { action: "verify", reference: "ref_paid_1" } })
+  await handler(req, res)
+
+  assert.equal(res._getStatus(), 200)
+  const unlock = s.calls.find((c) => /array_append\(unlocked_tools/i.test(c.sql))
+  assert.ok(unlock)
+  assert.equal(unlock.params[2], "365 days", "the recorded yearly cycle owns the full term")
+})
+
+test("API Paystack: five times the monthly price no longer buys a year", async () => {
+  const paymentRows = [{
+    user_id: BUYER.id,
+    email: BUYER.email,
+    amount: 24.95,
+    currency: "USD",
+    tool: "pdf-to-word",
+    status: "pending",
+    metadata: { plannedPriceUsd: 4.99 },
+  }]
+  const { s, stubs } = paystackStubs({ user: BUYER, prices: PRICED, paymentRows })
+  const handler = loadHandler("api/paystack.ts", stubs, {
+    fetch: async () => ({
+      status: 200,
+      json: async () => ({
+        status: true,
+        data: { status: "success", amount: 2495, currency: "USD", reference: "ref_paid_1", customer: { email: BUYER.email } },
+      }),
+    }),
+  })
+
+  const { req, res } = createMockReqRes({ method: "GET", query: { action: "verify", reference: "ref_paid_1" } })
+  await handler(req, res)
+
+  assert.equal(res._getStatus(), 200)
+  const unlock = s.calls.find((c) => /array_append\(unlocked_tools/i.test(c.sql))
+  assert.ok(unlock)
+  assert.equal(unlock.params[2], "30 days", "an overpaid month stays a month for legacy rows")
 })
 
 test("API Paystack: a successful reference cannot be replayed to restore Pro", async () => {
@@ -684,7 +796,7 @@ test("API Paystack: a successful reference cannot be replayed to restore Pro", a
   s.db.query = async (sql, params) => {
     s.calls.push({ sql, params })
     if (/from payments/i.test(sql)) {
-      return /for update/i.test(sql) ? [{ status: payment.status }] : [{ ...payment }]
+      return /for update/i.test(sql) ? [{ ...payment }] : [{ ...payment }]
     }
     if (/update payments set status = 'success'/i.test(sql)) {
       payment = { ...payment, status: "success" }
@@ -798,8 +910,161 @@ test("API Paystack: a late provider failure cannot overwrite a concurrent succes
   assert.equal(slow.res._getStatus(), 402)
   assert.equal(payment.status, "success")
   assert.equal(proGrants, 1)
-  assert.ok(s.calls.some((call) => /update payments set status = \$2/i.test(call.sql) && call.params?.[1] === "failed" && /status <> 'success'/i.test(call.sql)))
+  assert.ok(s.calls.some((call) => /update payments set status = 'failed'/i.test(call.sql) && /status <> 'success'/i.test(call.sql)))
 })
+
+test("API Paystack: an unsigned or forged webhook is rejected without touching the ledger", async () => {
+  const { s, stubs } = paystackStubs({ user: null, paymentRows: [] })
+  const handler = loadHandler("api/paystack.ts", stubs)
+  const raw = JSON.stringify({
+    event: "charge.success",
+    data: { reference: "ref_hook_forged", amount: 1900, currency: "USD", customer: { email: BUYER.email } },
+  })
+
+  const unsigned = createMockReqRes({ method: "POST", query: { action: "webhook" }, body: raw })
+  await handler(unsigned.req, unsigned.res)
+  assert.equal(unsigned.res._getStatus(), 401)
+
+  const wrongKey = createMockReqRes({
+    method: "POST",
+    query: { action: "webhook" },
+    body: raw,
+    headers: { "x-paystack-signature": signPaystackBody(raw, "sk_attacker_key") },
+  })
+  await handler(wrongKey.req, wrongKey.res)
+  assert.equal(wrongKey.res._getStatus(), 401)
+
+  const tampered = createMockReqRes({
+    method: "POST",
+    query: { action: "webhook" },
+    body: raw.replace("1900", "1"),
+    headers: { "x-paystack-signature": signPaystackBody(raw, "sk_test_server_side") },
+  })
+  await handler(tampered.req, tampered.res)
+  assert.equal(tampered.res._getStatus(), 401)
+
+  assert.deepEqual(s.calls, [], "no payment or user row is read or written")
+})
+
+test("API Paystack: a signed charge.success settles a closed-tab payment exactly once", async () => {
+  let payment = {
+    user_id: BUYER.id,
+    email: BUYER.email,
+    amount: 19,
+    currency: "USD",
+    tool: "pro-monthly",
+    status: "pending",
+  }
+  let proGrants = 0
+  const s = createStubs({ admin: null, gateway: { secretKey: "sk_test_server_side" } })
+  s.db.query = async (sql, params) => {
+    s.calls.push({ sql, params })
+    if (/from payments/i.test(sql)) return /for update/i.test(sql) ? [{ ...payment }] : [{ ...payment }]
+    if (/update payments set status = 'success'/i.test(sql)) payment = { ...payment, status: "success" }
+    if (/update users set subscription_tier = 'pro'/i.test(sql)) proGrants++
+    if (/from users/i.test(sql)) {
+      return [{
+        id: BUYER.id,
+        email: BUYER.email,
+        name: "Buyer",
+        role: "user",
+        subscription_tier: "pro",
+        pro_status: "active",
+        unlocked_tools: [],
+      }]
+    }
+    return []
+  }
+  s.db.queryAuthoritative = s.db.query
+  const handler = loadHandler("api/paystack.ts", {
+    "../server/_lib/db.ts": s.db,
+    "../server/_lib/auth.ts": s.auth,
+    "../server/_lib/providers.ts": s.providers,
+  })
+
+  const raw = JSON.stringify({
+    event: "charge.success",
+    data: { reference: "ref_hook_paid", amount: 1900, currency: "USD", customer: { email: BUYER.email } },
+  })
+  const delivery = () => createMockReqRes({
+    method: "POST",
+    query: { action: "webhook" },
+    body: raw,
+    headers: { "x-paystack-signature": signPaystackBody(raw, "sk_test_server_side") },
+  })
+
+  const first = delivery()
+  await handler(first.req, first.res)
+  assert.equal(first.res._getStatus(), 200)
+  assert.equal(payment.status, "success", "the ledger is settled without a browser session")
+  assert.equal(proGrants, 1)
+
+  const retry = delivery()
+  await handler(retry.req, retry.res)
+  assert.equal(retry.res._getStatus(), 200, "a Paystack retry is acknowledged")
+  assert.equal(proGrants, 1, "a retried delivery cannot grant Pro twice")
+})
+
+test("API Paystack: a signed event for a different amount fails the ledger instead of granting", async () => {
+  let payment = {
+    user_id: BUYER.id,
+    email: BUYER.email,
+    amount: 19,
+    currency: "USD",
+    tool: "pro-monthly",
+    status: "pending",
+  }
+  let proGrants = 0
+  const s = createStubs({ admin: null, gateway: { secretKey: "sk_test_server_side" } })
+  s.db.query = async (sql, params) => {
+    s.calls.push({ sql, params })
+    if (/from payments/i.test(sql)) return /for update/i.test(sql) ? [{ ...payment }] : [{ ...payment }]
+    if (/update payments set status = 'failed'/i.test(sql)) payment = { ...payment, status: "failed" }
+    if (/update users set subscription_tier = 'pro'/i.test(sql)) proGrants++
+    return []
+  }
+  s.db.queryAuthoritative = s.db.query
+  const handler = loadHandler("api/paystack.ts", {
+    "../server/_lib/db.ts": s.db,
+    "../server/_lib/auth.ts": s.auth,
+    "../server/_lib/providers.ts": s.providers,
+  })
+
+  const raw = JSON.stringify({
+    event: "charge.success",
+    data: { reference: "ref_hook_short", amount: 100, currency: "USD", customer: { email: BUYER.email } },
+  })
+  const { req, res } = createMockReqRes({
+    method: "POST",
+    query: { action: "webhook" },
+    body: raw,
+    headers: { "x-paystack-signature": signPaystackBody(raw, "sk_test_server_side") },
+  })
+  await handler(req, res)
+
+  assert.equal(res._getStatus(), 200, "acknowledged so Paystack stops retrying")
+  assert.equal(payment.status, "failed")
+  assert.equal(proGrants, 0)
+})
+
+test("API Paystack: webhook events other than charge.success are acknowledged and ignored", async () => {
+  const { s, stubs } = paystackStubs({ user: null })
+  const handler = loadHandler("api/paystack.ts", stubs)
+  const raw = JSON.stringify({ event: "charge.failed", data: { reference: "ref_hook_failed", amount: 100 } })
+  const { req, res } = createMockReqRes({
+    method: "POST",
+    query: { action: "webhook" },
+    body: raw,
+    headers: { "x-paystack-signature": signPaystackBody(raw, "sk_test_server_side") },
+  })
+  await handler(req, res)
+  assert.equal(res._getStatus(), 200)
+  assert.deepEqual(s.calls, [])
+})
+
+function signPaystackBody(raw, secret) {
+  return require("node:crypto").createHmac("sha512", secret).update(raw).digest("hex")
+}
 
 test("API Paystack: a verified charge survives an account email change", async () => {
   const actor = { ...BUYER, email: "new-address@example.com" }
@@ -2615,6 +2880,36 @@ test("Users API: a sub-administrator cannot grant themselves Pro status", async 
   const update = s.calls.find((call) => /update users set name = coalesce/i.test(call.sql))
   assert.ok(update)
   assert.doesNotMatch(update.sql, /role =|subscription_tier =|pro_status =|unlocked_tools =/)
+})
+
+test("Users API: an administrator grant outranks an expired paid period", async () => {
+  const target = {
+    ...ROOT_USER,
+    id: "usr_member",
+    email: "member@example.com",
+    role: "user",
+    subscription_tier: "pro",
+    pro_status: "active",
+    pro_expires_at: "2026-01-01T00:00:00.000Z",
+    unlocked_tools: ["pdf-to-word"],
+    unlock_expires_at: { "pdf-to-word": "2026-01-01T00:00:00.000Z" },
+  }
+  const s = usersStubs({ actor: ROOT_USER, target })
+  const handler = loadHandler("server/db/users.ts", {
+    "../_lib/db.ts": s.db,
+    "../_lib/auth.ts": s.auth,
+  })
+  const { req, res } = createMockReqRes({
+    method: "POST",
+    body: { user: { id: target.id, unlockedTools: ["pdf-to-word", "pdf-merge"], proStatus: "active" } },
+  })
+  await handler(req, res)
+
+  assert.equal(res._getStatus(), 200)
+  const update = s.calls.find((call) => /update users/i.test(call.sql) && /unlock_expires_at/i.test(call.sql))
+  assert.ok(update, "the privileged update carries the expiry map")
+  assert.deepEqual(JSON.parse(JSON.stringify(update.params[8])), ["pdf-to-word", "pdf-merge"])
+  assert.match(update.sql, /pro_expires_at = case when \$6 = 'active' then null/)
 })
 
 test("Public database status does not expose an administrator email", async () => {

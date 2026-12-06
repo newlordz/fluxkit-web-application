@@ -128,14 +128,6 @@
   -webkit-text-fill-color: var(--accent);
 }
 
-:root[data-theme='light'] .workspace-badge {
-  background: #ecfdf5;
-  border: 1px solid #a7f3d0;
-  color: #047857;
-  font-weight: 600;
-  letter-spacing: 0.5px;
-}
-
 /* Visitor Pass & Badges Studio Light Theme */
 :root[data-theme='light'] .badge-canvas-wrapper {
   background: #f1f5f9;

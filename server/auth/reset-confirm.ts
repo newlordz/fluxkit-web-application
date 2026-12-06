@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http"
 import { cors, json, queryAuthoritative, readBody } from "../_lib/db.ts"
 import { resetPasswordWithCode } from "../_lib/auth.ts"
+import { serializeEntitlements } from "../_lib/entitlements.ts"
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   cors(req, res)
@@ -27,7 +28,8 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     if (!result.ok) return json(res, 400, { ok: false, error: result.error })
 
     const [user] = await queryAuthoritative<any>(
-      `select id, email, name, role, subscription_tier, pro_status, unlocked_tools from users where id = $1`,
+      `select id, email, name, role, subscription_tier, pro_status, pro_expires_at,
+              unlocked_tools, unlock_expires_at from users where id = $1`,
       [result.userId],
     )
 
@@ -41,9 +43,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
             name: user.name,
             provider: user.provider,
             role: user.role,
-            subscriptionTier: user.subscription_tier,
-            proStatus: user.pro_status,
-            unlockedTools: user.unlocked_tools,
+            ...serializeEntitlements(user),
           }
         : null,
     })

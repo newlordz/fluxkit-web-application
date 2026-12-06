@@ -859,45 +859,4 @@ test("new sessions return an opaque token but persist only its hash", async () =
   assert.equal(stored[2], session.expiresAt)
 })
 
-test("database sync cannot transfer an existing showcase to a different owner", async () => {
-  const writes = []
-  const row = (owner, updatedAt) => ({
-    id: "shared_showcase",
-    owner_user_id: owner,
-    title: owner,
-    published: true,
-    payload: { owner },
-    created_at: "2026-01-01T00:00:00.000Z",
-    updated_at: updatedAt,
-  })
-  const sync = loadModule("server/_lib/sync.ts", {}, {
-    fetch: async (url, init) => {
-      const connectionString = init.headers["Neon-Connection-String"]
-      const target = new URL(connectionString).hostname
-      const { query } = JSON.parse(init.body)
-      if (/^select /i.test(query)) {
-        const rows = /from showcases/i.test(query)
-          ? [target === "primary.example.neon.tech" ? row("usr_victim", "2026-01-01T00:00:00.000Z") : row("usr_attacker", "2026-02-01T00:00:00.000Z")]
-          : []
-        return { ok: true, json: async () => ({ rows }) }
-      }
-      writes.push({ target, query })
-      return { ok: true, json: async () => ({ rows: [] }) }
-    },
-  })
 
-  const result = await sync.syncDatabases({
-    primaryUrl: "postgres://test@primary.example.neon.tech/db",
-    fallbackUrl: "postgres://test@fallback.example.neon.tech/db",
-  })
-
-  assert.equal(result.ok, true)
-  const primaryToFallback = writes.find((write) =>
-    write.target === "fallback.example.neon.tech" && /insert into showcases/i.test(write.query),
-  )
-  assert.ok(primaryToFallback)
-  assert.match(primaryToFallback.query, /owner_user_id = excluded\.owner_user_id/)
-  assert.match(primaryToFallback.query, /payload = excluded\.payload/)
-  assert.doesNotMatch(primaryToFallback.query, /where excluded\.updated_at/)
-  assert.equal(writes.some((write) => write.target === "primary.example.neon.tech"), false)
-})

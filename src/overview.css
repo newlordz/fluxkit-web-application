@@ -328,6 +328,13 @@
   flex-shrink: 0;
 }
 
+.search-quick-hint {
+  font-size: 12.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .quick-filter-chip {
   display: inline-flex;
   align-items: center;
@@ -813,6 +820,7 @@
 .overview-card-wrapper {
   position: relative;
   perspective: 1000px;
+  display: flex;
 }
 
 .overview-card {
@@ -820,6 +828,7 @@
   display: flex;
   flex-direction: column;
   width: 100%;
+  height: 100%;
   text-align: left;
   border-radius: 18px;
   padding: 22px 20px 18px;
@@ -882,10 +891,212 @@
   opacity: 1;
 }
 
+/* --- Member rail: facepile of the tools bundled inside a card --- */
+.member-rail {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+}
+
+.member-chip {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  margin-left: -3px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 0 0 3px var(--surface), 0 1px 4px rgba(0, 0, 0, 0.18);
+  animation: member-chip-in 0.4s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation-delay: calc(var(--chip-index, 0) * 45ms);
+  transition: margin 0.3s cubic-bezier(0.16, 1, 0.3, 1),
+              transform 0.3s cubic-bezier(0.16, 1, 0.3, 1),
+              box-shadow 0.3s ease;
+}
+
+/* Chips are buttons now; global button reset covers the rest. */
+button.member-chip {
+  padding: 0;
+}
+
+.member-chip.is-primary {
+  width: 44px;
+  height: 44px;
+  margin-left: 0;
+  box-shadow: 0 0 0 3px var(--surface), 0 2px 8px rgba(0, 0, 0, 0.22);
+}
+
+.member-chip.is-more {
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--muted);
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.member-chip:first-child {
+  margin-left: 0;
+}
+
+/* Rail chips reuse the badge markup but must not inherit the card icon motion. */
+.member-rail .tool-badge-box {
+  border-radius: 50%;
+  transform: none !important;
+  box-shadow: none !important;
+}
+
+.member-rail svg {
+  width: 13px;
+  height: 13px;
+}
+
+.member-chip.is-primary svg {
+  width: 24px;
+  height: 24px;
+}
+
+.member-chip:hover {
+  transform: translateY(-5px) scale(1.16);
+  box-shadow: 0 0 0 3px var(--surface), 0 8px 16px -2px rgba(0, 0, 0, 0.3);
+  z-index: 3;
+}
+
+/* All-tools grid cards use a slightly larger version of the same facepile. */
+.tool-card-cluster .member-chip {
+  width: 26px;
+  height: 26px;
+  margin-left: -3px;
+}
+
+.tool-card-cluster .member-chip.is-primary {
+  width: 42px;
+  height: 42px;
+  margin-left: 0;
+}
+
+.tool-card-cluster svg {
+  width: 14px;
+  height: 14px;
+}
+
+.tool-card-cluster .member-chip.is-primary svg {
+  width: 22px;
+  height: 22px;
+}
+
+@media (max-width: 650px) {
+  /* Chips are tap targets now, so keep them large enough for a thumb. */
+  .tool-card-cluster .member-chip {
+    width: 28px;
+    height: 28px;
+    margin-left: -5px;
+  }
+
+  .tool-card-cluster .member-chip.is-primary {
+    width: 44px;
+    height: 44px;
+    margin-left: 0;
+  }
+
+  .tool-card-cluster svg {
+    width: 15px;
+    height: 15px;
+  }
+
+  .tool-card-cluster .member-chip.is-primary svg {
+    width: 22px;
+    height: 22px;
+  }
+}
+
+/* Floating name label, portalled to the body so no card ever clips it. */
+.chip-tooltip {
+  position: fixed;
+  transform: translate(-50%, -100%);
+  z-index: 9999;
+  pointer-events: none;
+  white-space: nowrap;
+  padding: 4px 9px;
+  border-radius: 6px;
+  background: #0f172a;
+  color: #f8fafc;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 8px 20px -6px rgba(0, 0, 0, 0.45);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  animation: chip-tooltip-in 0.12s ease both;
+}
+
+@keyframes chip-tooltip-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, calc(-100% + 3px));
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -100%);
+  }
+}
+
+/* Chips near the top of the viewport show their label underneath instead. */
+.chip-tooltip.is-below {
+  transform: translate(-50%, 0);
+  animation-name: chip-tooltip-in-below;
+}
+
+@keyframes chip-tooltip-in-below {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -3px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+@keyframes member-chip-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.8);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (max-width: 620px) {
+  .member-chip {
+    width: 28px;
+    height: 28px;
+    margin-left: -5px;
+  }
+
+  .member-chip.is-primary {
+    width: 44px;
+    height: 44px;
+    margin-left: 0;
+  }
+
+  .member-rail svg {
+    width: 15px;
+    height: 15px;
+  }
+
+  .member-chip.is-primary svg {
+    width: 24px;
+    height: 24px;
+  }
+}
+
 /* Card Header (Icon Badge + Actions) */
 .card-top-row {
   position: relative;
-  z-index: 2;
+  z-index: 3;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;

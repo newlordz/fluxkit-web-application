@@ -212,18 +212,18 @@ test("Suite: server database pool resilience", async (t) => {
     }
   })
 
-  await t.test("P.8 falls back to FALLBACK_DB_URL when primary stays unreachable", async () => {
+  await t.test("P.8 a configured FALLBACK_DB_URL is ignored so a dead primary fails loudly", async () => {
     const saved = process.env.FALLBACK_DB_URL
     process.env.FALLBACK_DB_URL = "postgres://fixture@fallback.example:5432/masterfilepro"
     try {
       const state = freshState({ staleFailures: 2 })
       const db = loadDbModule(state)
 
-      const rows = await db.query("select 42")
-      assert.equal(rows[0].echo, "select 42")
-      assert.equal(
-        state.pools[state.pools.length - 1].config.connectionString,
-        process.env.FALLBACK_DB_URL,
+      await assert.rejects(() => db.query("select 42"), /Connection terminated/)
+      assert.equal(state.pools.length, 2, "the retry rebuilt the primary pool once")
+      assert.ok(
+        state.pools.every((pool) => pool.config.connectionString === process.env.SUPABASE_DB_URL),
+        "no query is ever sent to the configured fallback copy",
       )
     } finally {
       if (saved === undefined) delete process.env.FALLBACK_DB_URL

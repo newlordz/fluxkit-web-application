@@ -6,7 +6,20 @@ import {
   type CSSProperties,
   type PointerEvent as ReactPointerEvent,
 } from "react"
-import { Copy, Download, FolderOpen, Pause, Play, Plus, Redo2, Scissors, Trash2, Undo2 } from "lucide-react"
+import {
+  Copy,
+  Download,
+  FolderOpen,
+  Maximize2,
+  Pause,
+  Play,
+  Plus,
+  Redo2,
+  Save,
+  Scissors,
+  Trash2,
+  Undo2,
+} from "lucide-react"
 import {
   addClip,
   applyHistory,
@@ -27,7 +40,12 @@ import {
   type TrackId,
 } from "./audioEditor/model.ts"
 import { buildSchedule } from "./audioEditor/schedule.ts"
-import { createProjectStore, type ProjectSummary, type ProjectStore } from "./audioEditor/storage.ts"
+import {
+  createProjectStore,
+  type ProjectStore,
+  type ProjectSummary,
+  type StoredProject,
+} from "./audioEditor/storage.ts"
 import { computePeaks, drawWaveform } from "./audioEditor/waveform.ts"
 import { encodeWav } from "./audioEditor/wav.ts"
 import { encodeMp3 } from "./audioEditor/mp3.ts"
@@ -38,6 +56,8 @@ const MAX_DECODED_SECONDS = 10 * 60
 const PX_PER_SECOND = 40
 const HANDOFF_KEY = "masterfilepro-audio-handoff"
 const LAST_KEY = "masterfilepro-audio-last"
+const TAB_KEY = "masterfilepro-audio-tab"
+const CHANNEL_NAME = "masterfilepro-audio"
 
 type DragState = { id: string; startX: number; startY: number; origin: number; track: TrackId }
 type TrimState = { id: string; edge: "start" | "end"; startX: number; delta: number }
@@ -59,7 +79,11 @@ interface LoadedSource {
   lastModified: number
   duration: number
   buffer: AudioBuffer
+  // The original file is kept so a reopened project can be re-saved without re-encoding.
+  file: Blob
 }
+
+type SaveStatus = "idle" | "saving" | "saved" | "error" | "memory"
 
 export default function AudioEditor({
   initialFile,
@@ -98,16 +122,159 @@ export default function AudioEditor({
   // would both schedule nodes and the later set would orphan the earlier one.
   const startingRef = useRef(false)
 
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle")
+  const [saveNote, setSaveNote] = useState("")
+  const [revision, setRevision] = useState(0)
+  const [readOnly, setReadOnly] = useState(false)
+  const [handoffPending, setHandoffPending] = useState(false)
+  const autosaveTimer = useRef<number | undefined>(undefined)
+  const channelRef = useRef<BroadcastChannel | null>(null)
+  const tabIdRef = useRef("")
+  const stoppedRef = useRef(false)
+  const createdAtRef = useRef(Date.now())
+  const latestRef = useRef({ projectId, projectName, state, sources, revision, exportFormat, exportBitrate })
+  latestRef.current = { projectId, projectName, state, sources, revision, exportFormat, exportBitrate }
+
+  const tabId = useMemo(() => {
+    if (typeof sessionStorage === "undefined") return newId()
+    const existing = sessionStorage.getItem(TAB_KEY)
+    if (existing) return existing
+    const created = newId()
+    sessionStorage.setItem(TAB_KEY, created)
+    return created
+  }, [])
+  tabIdRef.current = tabId
+
   const duration = projectDuration(state)
   const clips = useMemo(() => timelineClips(state), [state])
 
   const getContext = () => (contextRef.current ??= new AudioContext())
 
   const commit = (operation: (current: ProjectState) => ProjectState) => {
+    if (readOnly) return
     setHistory((current) => {
       const next = operation(current.present)
       return next === current.present ? current : applyHistory(current, next)
     })
+  }
+
+  // Export settings are read from latestRef so a slow save still stores what the user saw.
+  function storedState() {
+    const current = latestRef.current
+    return {
+      clips: current.state.clips,
+      sources: Array.from(current.sources.values()).map(({ id, name, type, size, lastModified, duration }) => ({
+        id,
+        name,
+        type,
+        size,
+        lastModified,
+        duration,
+      })),
+      exportFormat: current.exportFormat,
+      exportBitrate: current.exportBitrate,
+    }
+  }
+
+  function sourceBlobs() {
+    return Array.from(latestRef.current.sources.values()).map(({ id, file }) => ({ id, blob: file }))
+  }
+
+  const defaultName = () => {
+    const first = Array.from(latestRef.current.sources.values())[0]
+    const stamp = new Date().toLocaleDateString(undefined, { month: "short", day: "numeric" })
+    return first ? `${first.name.replace(/\.[^.]+$/, "")} mix` : `Audio draft ${stamp}`
+  }
+
+  function record(kind: "draft" | "saved"): StoredProject {
+    const { projectId: id, projectName: name, revision: rev } = latestRef.current
+    return {
+      id,
+      name: name || defaultName(),
+      kind,
+      revision: rev,
+      createdAt: createdAtRef.current,
+      updatedAt: Date.now(),
+      state: storedState(),
+    }
+  }
+
+  function noteSaved(message: string) {
+    setSaveStatus("saved")
+    setSaveNote(message)
+    setHandoffPending(true)
+  }
+
+  async function writeDraft() {
+    const store = storeRef.current
+    if (!store || readOnly || stoppedRef.current) return
+    setSaveStatus("saving")
+    const result = await store.saveDraft(record("draft"), sourceBlobs())
+    if (result.ok) {
+      noteSaved("Saved just now")
+      setSummaries(await store.list())
+      channelRef.current?.postMessage({ type: "saved", projectId: latestRef.current.projectId })
+    } else {
+      setSaveStatus(result.reason === "quota" ? "error" : "memory")
+      setSaveNote(
+        result.reason === "quota"
+          ? "This browser is out of space. Export your mix and delete old projects."
+          : "Saving is unavailable in this browser. Export before closing the tab.",
+      )
+    }
+  }
+
+  // saveNow takes no arguments: the current record and revision are always the latest ones.
+  async function saveNow() {
+    const store = storeRef.current
+    if (!store || readOnly) return
+    setSaveStatus("saving")
+    const result = await store.saveProject(record("saved"), sourceBlobs(), latestRef.current.revision)
+    if (result.ok) {
+      setRevision(result.revision)
+      setProjectName((name) => name || defaultName())
+      latestRef.current = {
+        ...latestRef.current,
+        revision: result.revision,
+        projectName: latestRef.current.projectName || defaultName(),
+      }
+      noteSaved("Saved just now")
+      setSummaries(await store.list())
+      channelRef.current?.postMessage({ type: "saved", projectId: latestRef.current.projectId })
+      return
+    }
+    if (result.reason === "conflict") {
+      setSaveStatus("error")
+      setSaveNote("This project changed in another tab. Use Save as copy to keep your edits.")
+      return
+    }
+    setSaveStatus(result.reason === "quota" ? "error" : "memory")
+    setSaveNote("Couldn't save. Export your mix before closing the tab.")
+  }
+
+  async function saveAsCopy() {
+    const store = storeRef.current
+    if (!store || readOnly) return
+    const fresh = newId()
+    setProjectId(fresh)
+    setRevision(0)
+    createdAtRef.current = Date.now()
+    latestRef.current = { ...latestRef.current, projectId: fresh, revision: 0 }
+    const result = await store.saveProject(
+      { ...record("saved"), id: fresh, name: `${projectName || defaultName()} copy`, revision: 0 },
+      sourceBlobs(),
+      0,
+    )
+    if (result.ok) {
+      setRevision(result.revision)
+      latestRef.current = { ...latestRef.current, revision: result.revision }
+      localStorage.setItem(LAST_KEY, fresh)
+      noteSaved("Saved as a copy")
+      setSummaries(await store.list())
+    } else {
+      setSaveStatus("error")
+      setSaveNote("Couldn't save a copy. Export your mix before closing the tab.")
+    }
   }
 
   // Preview and export share this one scheduler (and therefore buildSchedule), so the
@@ -321,6 +488,7 @@ export default function AudioEditor({
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (readOnly) return
       const mod = event.ctrlKey || event.metaKey
       if (mod && event.key.toLowerCase() === "z") {
         event.preventDefault()
@@ -335,7 +503,7 @@ export default function AudioEditor({
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
-  }, [selectedId, commit])
+  }, [selectedId, commit, readOnly])
 
   useEffect(
     () => () => stopPlayback(),
@@ -345,6 +513,7 @@ export default function AudioEditor({
   )
 
   async function addFiles(files: File[]) {
+    if (readOnly) return
     for (const file of files) {
       if (file.size > MAX_FILE) {
         setNotice(`${file.name} is over the 200 MB limit.`)
@@ -366,6 +535,7 @@ export default function AudioEditor({
           lastModified: file.lastModified,
           duration: buffer.duration,
           buffer,
+          file,
         }
         setSources((current) => new Map(current).set(sourceId, source))
         const clip: Clip = {
@@ -397,6 +567,7 @@ export default function AudioEditor({
   useEffect(() => {
     if (typeof indexedDB === "undefined") {
       setNotice("Saving is unavailable in this browser. You can still edit and export.")
+      setSaveStatus("memory")
       return
     }
     const store = createProjectStore(indexedDB)
@@ -416,6 +587,86 @@ export default function AudioEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  // Debounced autosave: one draft write per quiet period rather than per edit.
+  useEffect(() => {
+    if (!storeRef.current || readOnly) return
+    window.clearTimeout(autosaveTimer.current)
+    autosaveTimer.current = window.setTimeout(() => {
+      void writeDraft()
+    }, 1500)
+    return () => window.clearTimeout(autosaveTimer.current)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state, readOnly])
+
+  // A single named pagehide handler, removed with visibilitychange in the same cleanup.
+  useEffect(() => {
+    const flush = () => {
+      if (document.visibilityState === "hidden") void writeDraft()
+    }
+    const onPageHide = () => void writeDraft()
+    window.addEventListener("pagehide", onPageHide)
+    document.addEventListener("visibilitychange", flush)
+    return () => {
+      window.removeEventListener("pagehide", onPageHide)
+      document.removeEventListener("visibilitychange", flush)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [readOnly])
+
+  useEffect(() => {
+    if (typeof BroadcastChannel === "undefined") return
+    const channel = new BroadcastChannel(CHANNEL_NAME)
+    channelRef.current = channel
+    channel.onmessage = (event) => {
+      const message = event.data as { type: string; projectId: string; tabId?: string }
+      const mine = latestRef.current.projectId
+      if (message.projectId !== mine) return
+      if (message.type === "saved") void storeRef.current?.list().then(setSummaries)
+      if (message.type === "claim" && message.tabId !== tabIdRef.current) {
+        setReadOnly(true)
+        setSaveNote("Editing continues in the other tab.")
+      }
+      if (message.type === "release-request" && message.tabId !== tabIdRef.current) {
+        void storeRef.current?.release(mine, tabIdRef.current)
+        setReadOnly(true)
+        setSaveNote("Editing continues in the other tab.")
+      }
+    }
+    return () => {
+      channel.close()
+      channelRef.current = null
+    }
+  }, [])
+
+  // Claim this project for the tab whenever the project id changes.
+  useEffect(() => {
+    if (!projectId || !storeRef.current) return
+    void storeRef.current.claim(projectId, tabIdRef.current).then((allowed) => {
+      if (!allowed) {
+        setReadOnly(true)
+        setSaveNote("Editing continues in the other tab.")
+      }
+    })
+  }, [projectId])
+
+  // Keep the ownership fresh; a tab that stops heartbeating loses the project after 15 s.
+  useEffect(() => {
+    if (!projectId) return
+    const interval = window.setInterval(() => {
+      void storeRef.current?.heartbeat(projectId, tabIdRef.current)
+    }, 5000)
+    return () => window.clearInterval(interval)
+  }, [projectId])
+
+  useEffect(
+    () => () => {
+      window.clearTimeout(autosaveTimer.current)
+      channelRef.current?.close()
+      channelRef.current = null
+    },
+    [],
+  )
+
   async function openProject(id: string) {
     const store = storeRef.current
     if (!store) return
@@ -427,7 +678,7 @@ export default function AudioEditor({
       if (!blob) continue
       try {
         const buffer = await getContext().decodeAudioData(await blob.arrayBuffer())
-        restored.set(meta.id, { ...meta, buffer })
+        restored.set(meta.id, { ...meta, buffer, file: blob })
       } catch {
         /* source skipped; clip stays marked unavailable */
       }
@@ -439,9 +690,54 @@ export default function AudioEditor({
     )
     setProjectId(stored.id)
     setProjectName(stored.name)
+    setRevision(stored.revision)
+    setExportFormat(stored.state.exportFormat)
+    setExportBitrate(stored.state.exportBitrate)
     setHistory(newHistory({ clips: stored.state.clips }))
     setLibraryOpen(false)
     localStorage.setItem(LAST_KEY, stored.id)
+    stoppedRef.current = false
+    const allowed = await store.claim(stored.id, tabIdRef.current)
+    setReadOnly(!allowed)
+    if (!allowed) setSaveNote("Editing continues in the other tab.")
+    setHandoffPending(true)
+  }
+
+  async function openFullScreen() {
+    const store = storeRef.current
+    const id = latestRef.current.projectId
+    window.clearTimeout(autosaveTimer.current)
+    await writeDraft()
+    stoppedRef.current = true
+    setReadOnly(true)
+    await store?.release(id, tabIdRef.current)
+    localStorage.setItem(HANDOFF_KEY, id)
+    localStorage.setItem(LAST_KEY, id)
+    const opened = window.open(`${location.origin}${location.pathname}#audio-editor`, "_blank")
+    if (!opened) {
+      stoppedRef.current = false
+      setReadOnly(false)
+      setSaveNote("Allow pop-ups for this site, then try again.")
+      return
+    }
+    setSaveNote("Editing continues in the other tab.")
+  }
+
+  async function takeOver() {
+    const store = storeRef.current
+    if (!store) return
+    const id = latestRef.current.projectId
+    channelRef.current?.postMessage({ type: "release-request", projectId: id, tabId: tabIdRef.current })
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    const allowed = await store.claim(id, tabIdRef.current)
+    if (!allowed) {
+      setSaveNote("The other tab is still editing. Try again in a moment.")
+      return
+    }
+    stoppedRef.current = false
+    setReadOnly(false)
+    setSaveNote("")
+    channelRef.current?.postMessage({ type: "claim", projectId: id, tabId: tabIdRef.current })
   }
 
   const selected = clips.find((clip) => clip.id === selectedId) ?? null
@@ -450,7 +746,7 @@ export default function AudioEditor({
     <section className="ae-shell" aria-label="Audio editor">
       <header className="ae-toolbar">
         <div className="ae-toolbar-group">
-          <button type="button" className="ae-primary" onClick={() => pickerRef.current?.click()}>
+          <button type="button" className="ae-primary" onClick={() => pickerRef.current?.click()} disabled={readOnly}>
             <Plus size={16} /> Add audio
           </button>
           <input
@@ -459,18 +755,57 @@ export default function AudioEditor({
             accept="audio/*"
             multiple
             hidden
-            onChange={(event) => void addFiles(Array.from(event.target.files ?? []))}
+            onChange={(event) => {
+              if (!readOnly) void addFiles(Array.from(event.target.files ?? []))
+              event.target.value = ""
+            }}
           />
           <button type="button" className="ae-ghost" onClick={() => setLibraryOpen(true)}>
             <FolderOpen size={16} /> Projects
           </button>
         </div>
         <div className="ae-toolbar-group">
+          <input
+            className="ae-name"
+            aria-label="Project name"
+            value={projectName}
+            placeholder={defaultName()}
+            onChange={(event) => setProjectName(event.target.value)}
+          />
+          <span className={`ae-save ae-save-${saveStatus}`} role="status">
+            {saveStatus === "saving"
+              ? "Saving…"
+              : saveStatus === "saved"
+                ? "Saved just now"
+                : saveStatus === "error"
+                  ? "Couldn't save"
+                  : saveStatus === "memory"
+                    ? "Not saving"
+                    : "Draft"}
+          </span>
+          <button
+            type="button"
+            className="ae-primary"
+            onClick={() => void saveNow()}
+            disabled={saveStatus === "saving" || readOnly}
+          >
+            <Save size={16} /> Save
+          </button>
+          <button type="button" className="ae-ghost" onClick={() => void saveAsCopy()} disabled={readOnly}>
+            Save as copy
+          </button>
+          {handoffPending && (
+            <button type="button" className="ae-primary" onClick={() => void openFullScreen()}>
+              <Maximize2 size={16} /> Open in full-screen tab
+            </button>
+          )}
+        </div>
+        <div className="ae-toolbar-group">
           <button
             type="button"
             className="ae-ghost"
             aria-label="Undo"
-            disabled={history.past.length === 0}
+            disabled={readOnly || history.past.length === 0}
             onClick={() => setHistory(undoHistory)}
           >
             <Undo2 size={16} />
@@ -479,7 +814,7 @@ export default function AudioEditor({
             type="button"
             className="ae-ghost"
             aria-label="Redo"
-            disabled={history.future.length === 0}
+            disabled={readOnly || history.future.length === 0}
             onClick={() => setHistory(redoHistory)}
           >
             <Redo2 size={16} />
@@ -522,9 +857,18 @@ export default function AudioEditor({
         </div>
       </header>
 
-      {notice && (
+      {readOnly && (
+        <div className="ae-readonly" role="status">
+          <p>This project is open in another tab. Editing continues there.</p>
+          <button type="button" className="ae-primary" onClick={() => void takeOver()}>
+            Continue editing here
+          </button>
+        </div>
+      )}
+
+      {(notice || saveNote) && (
         <p className="ae-notice" role="status">
-          {notice}
+          {notice || saveNote}
         </p>
       )}
 
@@ -539,6 +883,7 @@ export default function AudioEditor({
               // records a duplicate history snapshot that swallows an undo step.
               setSelectedId(null)
             }}
+            disabled={readOnly}
           >
             <Trash2 size={16} /> Delete
           </button>
@@ -736,11 +1081,17 @@ export default function AudioEditor({
             setHistory(newHistory({ clips: [] }))
             setSources(new Map())
             decodedRef.current = 0
+            createdAtRef.current = Date.now()
+            setRevision(0)
+            setSaveStatus("idle")
+            setSaveNote("")
+            stoppedRef.current = false
+            setReadOnly(false)
             setLibraryOpen(false)
           }}
           onDelete={(id) => {
             const store = storeRef.current
-            if (!store) return
+            if (!store || readOnly) return
             void store
               .deleteProject(id)
               .then(() => store.list())

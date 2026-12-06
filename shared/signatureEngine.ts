@@ -18,6 +18,12 @@ export interface SignaturePlacement {
   xPct: number
   /** Fraction of page height (0–1) of the field's top edge. */
   yPct: number
+  /** Fraction of page width (0–1) when the signer resized the field; defaults to the type's size. */
+  widthPct?: number
+  /** Fraction of page height (0–1) when the signer resized the field; defaults to the type's size. */
+  heightPct?: number
+  /** Set to false to omit the printed "Signed by … · date" line under a signature. */
+  showCaption?: boolean
 }
 
 export interface SignerSubmission {
@@ -132,6 +138,87 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
 }
 
+export const MIN_FIELD_WIDTH = 30
+export const MIN_FIELD_HEIGHT = 14
+
+export interface FieldBox {
+  /** Left edge in PDF points. */
+  x: number
+  /** Bottom edge in PDF points. */
+  y: number
+  /** Top edge in PDF points. */
+  top: number
+  width: number
+  height: number
+}
+
+/** Resolves a placement (including a signer-chosen size) to a box that stays inside the page. */
+export function resolveFieldBox(placement: SignaturePlacement, pageWidth: number, pageHeight: number): FieldBox {
+  const fallback = FIELD_SIZES[placement.type]
+  const maxWidth = Math.max(2, pageWidth - 8)
+  const maxHeight = Math.max(2, pageHeight - 8)
+  const width = clamp(
+    placement.widthPct ? placement.widthPct * pageWidth : fallback.width,
+    Math.min(MIN_FIELD_WIDTH, maxWidth),
+    maxWidth,
+  )
+  const height = clamp(
+    placement.heightPct ? placement.heightPct * pageHeight : fallback.height,
+    Math.min(MIN_FIELD_HEIGHT, maxHeight),
+    maxHeight,
+  )
+  const top = clamp(placement.yPct * pageHeight, 2, Math.max(2, pageHeight - height - 2))
+  const x = clamp(placement.xPct * pageWidth, 2, Math.max(2, pageWidth - width - 2))
+  return { x, y: pageHeight - top - height, top, width, height }
+}
+
+export type NudgeAction = "left" | "right" | "up" | "down"
+
+/**
+ * Keyboard nudging for a selected field. Without `resize` the field moves; with `resize`
+ * the matching edge grows or shrinks. Both respect the page edges and minimum sizes.
+ */
+export function nudgePlacement(
+  placement: SignaturePlacement,
+  action: NudgeAction,
+  pageWidth: number,
+  pageHeight: number,
+  stepPct: number,
+  resize = false,
+): SignaturePlacement {
+  const fallback = FIELD_SIZES[placement.type]
+  const widthPct = placement.widthPct ?? fallback.width / pageWidth
+  const heightPct = placement.heightPct ?? fallback.height / pageHeight
+  if (resize) {
+    const minWidth = Math.min(1, MIN_FIELD_WIDTH / pageWidth)
+    const minHeight = Math.min(1, MIN_FIELD_HEIGHT / pageHeight)
+    const maxWidth = Math.max(minWidth, 1 - placement.xPct)
+    const maxHeight = Math.max(minHeight, 1 - placement.yPct)
+    return {
+      ...placement,
+      widthPct:
+        action === "right"
+          ? clamp(widthPct + stepPct, minWidth, maxWidth)
+          : action === "left"
+            ? clamp(widthPct - stepPct, minWidth, maxWidth)
+            : widthPct,
+      heightPct:
+        action === "down"
+          ? clamp(heightPct + stepPct, minHeight, maxHeight)
+          : action === "up"
+            ? clamp(heightPct - stepPct, minHeight, maxHeight)
+            : heightPct,
+    }
+  }
+  const xPct = action === "left" ? placement.xPct - stepPct : action === "right" ? placement.xPct + stepPct : placement.xPct
+  const yPct = action === "up" ? placement.yPct - stepPct : action === "down" ? placement.yPct + stepPct : placement.yPct
+  return {
+    ...placement,
+    xPct: clamp(xPct, 0, Math.max(0, 1 - widthPct)),
+    yPct: clamp(yPct, 0, Math.max(0, 1 - heightPct)),
+  }
+}
+
 function wrapText(text: string, font: any, size: number, maxWidth: number): string[] {
   const lines: string[] = []
   for (const rawLine of text.split("\n")) {
@@ -234,12 +321,8 @@ export async function applySignatures(input: ApplySignaturesInput): Promise<Appl
     for (const placement of ownFields) {
       const page = pdf.getPage(placement.pageIndex)
       const { width, height } = page.getSize()
-      const size = FIELD_SIZES[placement.type]
-      const fieldWidth = Math.min(size.width, width - 8)
-      const fieldHeight = Math.min(size.height, height - 8)
-      const x = clamp(placement.xPct * width, 2, Math.max(2, width - fieldWidth - 2))
-      const yTop = clamp(placement.yPct * height, 2, Math.max(2, height - fieldHeight - 2))
-      const y = height - yTop - fieldHeight
+      const box = resolveFieldBox(placement, width, height)
+      const { x, y, width: fieldWidth, height: fieldHeight } = box
       page.drawRectangle({ x, y, width: fieldWidth, height: fieldHeight, borderColor: rgb(0.78, 0.82, 0.86), borderWidth: 0.6 })
 
       if (placement.type === "signature") {
@@ -249,8 +332,11 @@ export async function applySignatures(input: ApplySignaturesInput): Promise<Appl
           const fitted = fitText(submission.name, italic, 15, fieldWidth - 8)
           page.drawText(fitted.text, { x: x + 4, y: y + fieldHeight / 2 - fitted.size / 2, size: fitted.size, font: italic, color: rgb(0.1, 0.14, 0.2) })
         }
-        const caption = fitText(`Signed by ${submission.name} · ${signedDate}`, regular, 6.5, fieldWidth)
-        if (y - 8 >= 2) page.drawText(caption.text, { x, y: y - 8, size: caption.size, font: regular, color: rgb(0.38, 0.44, 0.5) })
+        if (placement.showCaption !== false && y - 8 >= 2) {
+          const label = submission.name ? `Signed by ${submission.name} · ${signedDate}` : `Signed ${signedDate}`
+          const caption = fitText(label, regular, 6.5, fieldWidth)
+          page.drawText(caption.text, { x, y: y - 8, size: caption.size, font: regular, color: rgb(0.38, 0.44, 0.5) })
+        }
       } else if (placement.type === "initials") {
         const fitted = fitText(submission.initials, bold, 13, fieldWidth - 8)
         page.drawText(fitted.text, { x: x + 4, y: y + fieldHeight / 2 - fitted.size / 2, size: fitted.size, font: bold, color: rgb(0.1, 0.14, 0.2) })
@@ -307,7 +393,7 @@ export async function applySignatures(input: ApplySignaturesInput): Promise<Appl
   writer.write("Hash chain: each record hash is SHA-256(previous record hash + canonical signer record). Any later change breaks the chain.", { size: 8.5, color: muted, gap: 8 })
 
   events.forEach((event) => {
-    writer.write(`${event.seq}. ${event.name}${event.email ? ` <${event.email}>` : ""}`, { size: 10.5, font: bold, gap: 1 })
+    writer.write(`${event.seq}. ${event.name || event.email || "Signer"}${event.name && event.email ? ` <${event.email}>` : ""}`, { size: 10.5, font: bold, gap: 1 })
     writer.write(`${event.method === "draw" ? "Drawn" : "Typed"} signature · signed ${event.signedAt} UTC · fields: ${event.fields.join(", ") || "none"}`, { size: 8.5, gap: 2 })
     writer.write(`Record hash: ${event.hash}`, { size: 7.5, font: mono, gap: 9 })
   })

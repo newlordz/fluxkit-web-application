@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http"
 import { cors, json, readBody } from "../_lib/db.ts"
 import { authenticatePassword } from "../_lib/auth.ts"
+import { serializeEntitlements } from "../_lib/entitlements.ts"
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   cors(req, res)
@@ -39,9 +40,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         name: result.user.name,
         provider: result.user.provider || "email",
         role: result.user.role,
-        subscriptionTier: result.user.subscription_tier,
-        proStatus: result.user.pro_status,
-        unlockedTools: result.user.unlocked_tools,
+        ...serializeEntitlements(result.user),
         emailVerified: result.user.email_verified === true,
       },
     })

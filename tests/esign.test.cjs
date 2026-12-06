@@ -210,7 +210,9 @@ test("create requires a signed-in owner and stores only token hashes", async () 
       origin: "https://evil.example",
       documentName: "contract.pdf",
       signers: [{ id: "s1", name: "Ama Mensah", email: "ama@example.com" }],
-      placements: [{ id: "f1", signerId: "s1", pageIndex: 0, type: "signature", xPct: 0.1, yPct: 0.1 }],
+      placements: [
+        { id: "f1", signerId: "s1", pageIndex: 0, type: "signature", xPct: 0.1, yPct: 0.1, widthPct: 0.4, heightPct: 0.15, showCaption: false },
+      ],
     },
     headers: { origin: "https://evil.example" },
   })
@@ -235,10 +237,38 @@ test("create requires a signed-in owner and stores only token hashes", async () 
   const requestInsert = calls.find((call) => /insert into esign_requests/i.test(call.sql))
   assert.equal(requestInsert.params[1], "owner-1")
   assert.equal(requestInsert.params[7], 1)
+  const storedPlacements = JSON.parse(requestInsert.params[5])
+  assert.equal(storedPlacements[0].widthPct, 0.4)
+  assert.equal(storedPlacements[0].heightPct, 0.15)
+  assert.equal(storedPlacements[0].showCaption, false)
 
   assert.equal(mail.sentSignRequests.length, 1)
   assert.equal(mail.sentSignRequests[0].to, "ama@example.com")
   assert.ok(mail.sentSignRequests[0].link.endsWith(rawToken))
+})
+
+test("create drops out-of-range field sizes instead of rejecting the request", async () => {
+  const { stubs, state, calls } = baseStubs()
+  const handler = loadEesign(stubs)
+  state.requireUser = { id: "owner-1", name: "Owner", email: "owner@example.com" }
+  const { req, res } = mockReqRes({
+    method: "POST",
+    body: {
+      op: "create",
+      pdfBase64: PDF_BASE64,
+      documentName: "contract.pdf",
+      signers: [{ id: "s1", name: "Ama Mensah", email: "ama@example.com" }],
+      placements: [
+        { id: "f1", signerId: "s1", pageIndex: 0, type: "signature", xPct: 0.1, yPct: 0.1, widthPct: 1.5, heightPct: -0.1 },
+      ],
+    },
+  })
+  await handler(req, res)
+  assert.equal(res.statusCode, 200)
+  const requestInsert = calls.find((call) => /insert into esign_requests/i.test(call.sql))
+  const storedPlacements = JSON.parse(requestInsert.params[5])
+  assert.equal(storedPlacements[0].widthPct, undefined)
+  assert.equal(storedPlacements[0].heightPct, undefined)
 })
 
 test("create rejects non-PDF payloads, duplicate emails and unplaced signers", async () => {
@@ -256,6 +286,32 @@ test("create rejects non-PDF payloads, duplicate emails and unplaced signers", a
     await handler(req, res)
     assert.equal(res.statusCode, 400, JSON.stringify(body).slice(0, 80))
   }
+})
+
+test("create accepts a signer with only an email address", async () => {
+  const { stubs, state, calls, mail } = baseStubs()
+  const handler = loadEesign(stubs)
+  state.requireUser = { id: "owner-1", name: "Owner", email: "owner@example.com" }
+
+  const { req, res } = mockReqRes({
+    method: "POST",
+    body: {
+      op: "create",
+      pdfBase64: PDF_BASE64,
+      documentName: "contract.pdf",
+      signers: [{ id: "s1", name: "", email: "ama@example.com" }],
+      placements: [{ id: "f1", signerId: "s1", pageIndex: 0, type: "signature", xPct: 0.1, yPct: 0.1 }],
+    },
+    headers: { origin: "https://masterfilepro.com" },
+  })
+  await handler(req, res)
+
+  assert.equal(res.statusCode, 200)
+  assert.equal(res.body.links[0].name, "")
+  assert.equal(res.body.links[0].email, "ama@example.com")
+  const signerInsert = calls.find((call) => /insert into esign_signers/i.test(call.sql))
+  assert.equal(signerInsert.params[3], "")
+  assert.equal(mail.sentSignRequests[0].signerName, "")
 })
 
 test("signer session and document reject unknown, cancelled and expired links", async () => {

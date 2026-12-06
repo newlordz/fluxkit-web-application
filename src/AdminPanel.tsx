@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react"
+import React, { Fragment, useState, useEffect, useRef } from "react"
 import { createPortal } from "react-dom"
 import {
   ShieldAlert,
@@ -39,6 +39,7 @@ import {
   Zap,
   Sparkles,
   Layers,
+  Power,
   Download,
   Upload,
   UserCheck,
@@ -63,9 +64,11 @@ import {
   syncCloudApisWithServer,
   isDispatchableEndpoint,
   getCustomAdapterId,
+  deleteCloudApi,
   type CloudApiConfig,
   type ApiHealthResult,
 } from "./apiPoolService"
+import { groupApiAccounts } from "./apiPoolGrouping"
 import { authHeaders } from "./sessionService"
 import {
   getAdminConfig,
@@ -123,7 +126,6 @@ import {
   type PaymentProvider,
 } from "./paymentIntegrationService"
 import { tools } from "./config"
-import { useNotify } from "./Notifications"
 import { getLocalFeedbackEntries } from "./privacyTelemetry"
 import AdminTransactions from "./AdminTransactions"
 
@@ -365,6 +367,8 @@ export default function AdminPanel({
   const [savingApiId, setSavingApiId] = useState<string | null>(null)
   const [insightsData, setInsightsData] = useState<{
     totals: {
+      visits?: number
+      avgVisitsPerDay?: number
       opened: number
       filesAdded: number
       results: number
@@ -372,6 +376,7 @@ export default function AdminPanel({
       resultRate: number
       downloadRate: number
     }
+    visitsByDay?: { day: string; count: number }[]
     feedback: {
       "works-well": number
       "could-be-easier": number
@@ -420,9 +425,6 @@ export default function AdminPanel({
   const [savingTriageToolId, setSavingTriageToolId] = useState<string | null>(null)
   const [apiHealthResults, setApiHealthResults] =
     useState<Record<string, ApiHealthResult>>({})
-  const [showApiSecrets, setShowApiSecrets] = useState<Record<string, boolean>>(
-    {},
-  )
   const [editingApiId, setEditingApiId] = useState<string | null>(null)
   const apiImportFileRef = useRef<HTMLInputElement>(null)
   // A text-selection drag that starts inside the modal and ends on the backdrop
@@ -432,6 +434,18 @@ export default function AdminPanel({
   const [editApiSecretInput, setEditApiSecretInput] = useState("")
   const [editApiQuotaInput, setEditApiQuotaInput] = useState<number>(500)
   const [isAddingCustomApi, setIsAddingCustomApi] = useState(false)
+  // Accounts saved for one provider are folded into one card; "add account"
+  // carries the card's provider/endpoint into the same modal.
+  const [addAccountTarget, setAddAccountTarget] = useState<{
+    name: string
+    provider: string
+    category: CloudApiConfig["category"]
+    endpoint?: string
+    quota: number
+  } | null>(null)
+  const [collapsedApiGroups, setCollapsedApiGroups] = useState<
+    Record<string, boolean>
+  >({})
   const [newApiName, setNewApiName] = useState("")
   const [newApiEndpoint, setNewApiEndpoint] = useState("")
   const [newApiKey, setNewApiKey] = useState("")
@@ -641,12 +655,24 @@ export default function AdminPanel({
     () => getActiveGateway()?.id || "paystack",
   )
   const [testingGatewayId, setTestingGatewayId] = useState<string | null>(null)
-  const notify = useNotify()
-  const [showSecretKey, setShowSecretKey] = useState<Record<string, boolean>>(
-    {},
-  )
+  // Server only returns a mask for stored credentials, so "show" can never reveal
+  // the key. These flags mean "the admin is typing a replacement key" instead.
+  const [replacingGatewaySecret, setReplacingGatewaySecret] = useState<
+    Record<string, boolean>
+  >({})
+  // Drafts stay in component state until committed, so a half-typed key never
+  // reaches the server and a blur on an empty box cannot clear a working key.
+  const [gatewaySecretDrafts, setGatewaySecretDrafts] = useState<
+    Record<string, string>
+  >({})
+  const [revealGatewayDraft, setRevealGatewayDraft] = useState<
+    Record<string, boolean>
+  >({})
   const [toolQuery, setToolQuery] = useState("")
   const [toastMessage, setToastMessage] = useState("")
+  const [toastTone, setToastTone] = useState<"success" | "error" | "info">(
+    "success",
+  )
   const [justSavedGatewayId, setJustSavedGatewayId] = useState<string | null>(
     null,
   )
@@ -717,7 +743,8 @@ export default function AdminPanel({
     const mergeWithLocal = (serverData: any) => {
       const base = serverData || {
         periodDays: 30,
-        totals: { opened: 0, resultRate: 0, downloadRate: 0 },
+        totals: { visits: 0, avgVisitsPerDay: 0, opened: 0, filesAdded: 0, results: 0, downloads: 0, resultRate: 0, downloadRate: 0 },
+        visitsByDay: [],
         tools: [],
         feedback: { "works-well": 0, "could-be-easier": 0, "found-a-problem": 0 },
         feedbackByTool: [],
@@ -860,18 +887,14 @@ export default function AdminPanel({
   })
   const [pageError, setPageError] = useState("")
 
+  // Single notification surface for the admin console. Firing the app-wide
+  // notify stack too drew the same message twice in the same corner.
   const showToast = (
     msg: string,
     tone: "success" | "error" | "info" = "success",
   ) => {
+    setToastTone(tone)
     setToastMessage(msg)
-    try {
-      if (notify) {
-        if (tone === "error") notify.error(msg)
-        else if (tone === "info") notify.info(msg)
-        else notify.success(msg)
-      }
-    } catch {}
     setTimeout(() => setToastMessage(""), 3500)
   }
 
@@ -1496,6 +1519,66 @@ export default function AdminPanel({
     setGateways(getAllGateways())
   }
 
+  type GatewaySecretField = "secretKey" | "webhookSecret"
+
+  const startGatewaySecretDraft = (id: PaymentProvider, field: GatewaySecretField) => {
+    const key = `${id}:${field}`
+    setReplacingGatewaySecret((prev) => ({ ...prev, [key]: true }))
+    setGatewaySecretDrafts((prev) => ({ ...prev, [key]: "" }))
+    // Replacement text starts masked; "Show what I typed" is an opt-in reveal of
+    // the admin's own draft, never of the stored key.
+    setRevealGatewayDraft((prev) => ({ ...prev, [key]: false }))
+  }
+
+  const cancelGatewaySecretDraft = (id: PaymentProvider, field: GatewaySecretField) => {
+    const key = `${id}:${field}`
+    setReplacingGatewaySecret((prev) => ({ ...prev, [key]: false }))
+    setGatewaySecretDrafts((prev) => {
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
+    setRevealGatewayDraft((prev) => {
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
+  }
+
+  const commitGatewaySecretDraft = (
+    id: PaymentProvider,
+    field: GatewaySecretField,
+  ) => {
+    const key = `${id}:${field}`
+    const draft = (gatewaySecretDrafts[key] ?? "").trim()
+    // An empty box means the admin backed out, not "erase the working key".
+    if (!draft) {
+      cancelGatewaySecretDraft(id, field)
+      return
+    }
+    const gw = gateways.find((g) => g.id === id)
+    if (!gw) return
+    const previous = (gw[field] as string) || ""
+    const mask = previous.includes("•") ? previous : "••••••••"
+    const flag =
+      field === "secretKey" ? "hasSecretKey" : "hasWebhookSecret"
+    // The masked value here is a guess; the server's reply carries the new key's
+    // real last-4 tail, so refresh from it once the write has landed.
+    void saveGateway({ ...gw, [field]: draft }).then(async () => {
+      const fresh = await syncGatewaysWithServer()
+      if (fresh.length) setGateways(fresh)
+    })
+    setGateways((prev) =>
+      prev.map((g) =>
+        g.id === id ? { ...g, [field]: mask, [flag]: true } : g,
+      ),
+    )
+    cancelGatewaySecretDraft(id, field)
+    showToast(
+      `${gw.name} ${field === "secretKey" ? "secret key" : "webhook secret"} replaced.`,
+    )
+  }
+
   const handleSetPrimaryGateway = (id: PaymentProvider) => {
     setActiveGateway(id)
     setActiveGatewayId(id)
@@ -1658,6 +1741,8 @@ export default function AdminPanel({
 
       {toastMessage && (
         <div
+          role="status"
+          aria-live="polite"
           style={{
             position: "fixed",
             bottom: "28px",
@@ -1665,9 +1750,20 @@ export default function AdminPanel({
             zIndex: 99999,
             padding: "12px 20px",
             background: "var(--surface)",
-            border: "1px solid rgba(16,185,129,0.5)",
+            border: `1px solid ${
+              toastTone === "error"
+                ? "rgba(239,68,68,0.5)"
+                : toastTone === "info"
+                  ? "rgba(59,130,246,0.5)"
+                  : "rgba(16,185,129,0.5)"
+            }`,
             borderRadius: "10px",
-            color: "#10b981",
+            color:
+              toastTone === "error"
+                ? "#ef4444"
+                : toastTone === "info"
+                  ? "#3b82f6"
+                  : "#10b981",
             boxShadow: "0 10px 30px rgba(0,0,0,0.4)",
             fontSize: "13px",
             fontWeight: 600,
@@ -1677,7 +1773,12 @@ export default function AdminPanel({
             backdropFilter: "blur(12px)",
           }}
         >
-          <Check size={18} /> {toastMessage}
+          {toastTone === "error" ? (
+            <AlertCircle size={18} />
+          ) : (
+            <Check size={18} />
+          )}{" "}
+          {toastMessage}
         </div>
       )}
 
@@ -5609,8 +5710,9 @@ export default function AdminPanel({
                 }}
               >
                 Integrate Paystack, Stripe, Flutterwave, or custom payment
-                webhooks. Active gateways automatically process and verify
-                subscription activations for Pro tools.
+                gateways. Paystack charges are settled automatically even if the
+                buyer closes the tab, because the signed charge notification
+                arrives independently of the browser.
               </p>
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
@@ -5648,8 +5750,8 @@ export default function AdminPanel({
             {gateways.map((gw) => {
               const isPrimary = activeGatewayId === gw.id
               const isTesting = testingGatewayId === gw.id
-              const showSecret = !!showSecretKey[gw.id]
-              const showWebhook = !!showSecretKey[`${gw.id}:webhook`]
+              const replacingSecret = !!replacingGatewaySecret[gw.id]
+              const replacingWebhook = !!replacingGatewaySecret[`${gw.id}:webhook`]
               const storedSecretMask = gw.secretKey.includes("•")
                 ? gw.secretKey
                 : ""
@@ -5933,63 +6035,164 @@ export default function AdminPanel({
                           >
                             Secret Key / Private Token
                           </label>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setShowSecretKey((prev) => ({
-                                ...prev,
-                                [gw.id]: !prev[gw.id],
-                              }))
-                            }
+                          {(gw.hasSecretKey || replacingSecret) && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                replacingSecret
+                                  ? cancelGatewaySecretDraft(gw.id, "secretKey")
+                                  : startGatewaySecretDraft(gw.id, "secretKey")
+                              }
+                              style={{
+                                fontSize: "11px",
+                                background: "transparent",
+                                border: "none",
+                                color: "var(--muted)",
+                                cursor: "pointer",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: "4px",
+                              }}
+                            >
+                              {replacingSecret ? "Cancel" : "Replace key"}
+                            </button>
+                          )}
+                        </div>
+                        {gw.hasSecretKey && !replacingSecret ? (
+                          <div
                             style={{
-                              fontSize: "11px",
-                              background: "transparent",
-                              border: "none",
+                              width: "100%",
+                              padding: "8px 10px",
+                              borderRadius: "6px",
+                              border: "1px solid var(--border)",
+                              background: "var(--bg)",
+                              fontSize: "12px",
+                              fontFamily: "monospace",
                               color: "var(--muted)",
-                              cursor: "pointer",
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: "4px",
                             }}
                           >
-                            {showSecret ? (
-                              <EyeOff size={12} />
-                            ) : (
-                              <Eye size={12} />
-                            )}
-                            {showSecret ? "Hide" : "Show"}
-                          </button>
-                        </div>
-                        <input
-                          aria-label="Secret Key"
-                          type={showSecret ? "text" : "password"}
-                          value={storedSecretMask ? "" : gw.secretKey}
-                          onChange={(e) =>
-                            handleUpdateGatewayField(
-                              gw.id,
-                              "secretKey",
-                              e.target.value,
-                            )
-                          }
-                          onBlur={() => handleCommitGatewayField(gw.id)}
-                          placeholder={
-                            gw.hasSecretKey
-                              ? `Saved: ${storedSecretMask || "••••••••"} — type a new key to replace`
-                              : gw.id === "paystack"
+                            {storedSecretMask || "••••••••"}
+                          </div>
+                        ) : (
+                          <input
+                            aria-label="Secret Key"
+                            type={
+                              revealGatewayDraft[`${gw.id}:secretKey`]
+                                ? "text"
+                                : "password"
+                            }
+                            autoComplete="off"
+                            spellCheck={false}
+                            data-1p-ignore="true"
+                            data-lpignore="true"
+                            value={
+                              replacingSecret
+                                ? gatewaySecretDrafts[`${gw.id}:secretKey`] ?? ""
+                                : gw.secretKey
+                            }
+                            onChange={(e) => {
+                              if (replacingSecret) {
+                                const key = `${gw.id}:secretKey`
+                                setGatewaySecretDrafts((prev) => ({
+                                  ...prev,
+                                  [key]: e.target.value,
+                                }))
+                              } else {
+                                handleUpdateGatewayField(
+                                  gw.id,
+                                  "secretKey",
+                                  e.target.value,
+                                )
+                              }
+                            }}
+                            onBlur={() => {
+                              // A replacement is committed only by its Save button:
+                              // blurring to reach Cancel must not save the draft.
+                              if (!replacingSecret) handleCommitGatewayField(gw.id)
+                            }}
+                            placeholder={
+                              gw.id === "paystack"
                                 ? "sk_test_... or sk_live_..."
                                 : "sk_..."
-                          }
-                          style={{
-                            width: "100%",
-                            padding: "8px 10px",
-                            borderRadius: "6px",
-                            border: "1px solid var(--border)",
-                            fontSize: "12px",
-                            fontFamily: "monospace",
-                            background: "var(--bg)",
-                            color: "var(--text)",
-                          }}
-                        />
+                            }
+                            style={{
+                              width: "100%",
+                              padding: "8px 10px",
+                              borderRadius: "6px",
+                              border: "1px solid var(--border)",
+                              fontSize: "12px",
+                              fontFamily: "monospace",
+                              background: "var(--bg)",
+                              color: "var(--text)",
+                            }}
+                          />
+                        )}
+                        {(replacingSecret ||
+                          (!gw.hasSecretKey && !!gw.secretKey)) && (
+                          <div
+                            style={{
+                              marginTop: "6px",
+                              display: "flex",
+                              alignItems: "center",
+                              gap: "8px",
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            {replacingSecret && (
+                              <button
+                                type="button"
+                                className="primary"
+                                disabled={!gatewaySecretDrafts[`${gw.id}:secretKey`]?.trim()}
+                                onClick={() => commitGatewaySecretDraft(gw.id, "secretKey")}
+                                style={{
+                                  fontSize: "11px",
+                                  padding: "5px 12px",
+                                  borderRadius: "4px",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: "4px",
+                                  opacity: gatewaySecretDrafts[`${gw.id}:secretKey`]?.trim()
+                                    ? 1
+                                    : 0.5,
+                                  cursor: gatewaySecretDrafts[`${gw.id}:secretKey`]?.trim()
+                                    ? "pointer"
+                                    : "not-allowed",
+                                }}
+                              >
+                                <Save size={11} /> Save key
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const key = `${gw.id}:secretKey`
+                                setRevealGatewayDraft((prev) => ({
+                                  ...prev,
+                                  [key]: !prev[key],
+                                }))
+                              }}
+                              style={{
+                                fontSize: "11px",
+                                background: "transparent",
+                                border: "none",
+                                color: "var(--muted)",
+                                cursor: "pointer",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: "4px",
+                              }}
+                            >
+                              {revealGatewayDraft[`${gw.id}:secretKey`] ? (
+                                <EyeOff size={12} />
+                              ) : (
+                                <Eye size={12} />
+                              )}
+                              {revealGatewayDraft[`${gw.id}:secretKey`]
+                                ? "Hide what I typed"
+                                : "Show what I typed"}
+                            </button>
+                          </div>
+                        )}
                       </div>
 
                       <div
@@ -6017,63 +6220,174 @@ export default function AdminPanel({
                             >
                               Webhook Secret
                             </label>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setShowSecretKey((prev) => ({
-                                  ...prev,
-                                  [`${gw.id}:webhook`]: !prev[
-                                    `${gw.id}:webhook`
-                                  ],
-                                }))
-                              }
+                            {(gw.hasWebhookSecret || replacingWebhook) && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  replacingWebhook
+                                    ? cancelGatewaySecretDraft(gw.id, "webhookSecret")
+                                    : startGatewaySecretDraft(gw.id, "webhookSecret")
+                                }
+                                style={{
+                                  fontSize: "11px",
+                                  background: "transparent",
+                                  border: "none",
+                                  color: "var(--muted)",
+                                  cursor: "pointer",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: "4px",
+                                }}
+                              >
+                                {replacingWebhook ? "Cancel" : "Replace secret"}
+                              </button>
+                            )}
+                          </div>
+                          {gw.hasWebhookSecret && !replacingWebhook ? (
+                            <div
                               style={{
-                                fontSize: "11px",
-                                background: "transparent",
-                                border: "none",
+                                width: "100%",
+                                padding: "8px 10px",
+                                borderRadius: "6px",
+                                border: "1px solid var(--border)",
+                                background: "var(--bg)",
+                                fontSize: "12px",
+                                fontFamily: "monospace",
                                 color: "var(--muted)",
-                                cursor: "pointer",
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: "4px",
                               }}
                             >
-                              {showWebhook ? (
-                                <EyeOff size={12} />
-                              ) : (
-                                <Eye size={12} />
+                              {storedWebhookMask || "••••••••"}
+                            </div>
+                          ) : (
+                            <input
+                              aria-label="Webhook Secret"
+                              type={
+                                revealGatewayDraft[`${gw.id}:webhookSecret`]
+                                  ? "text"
+                                  : "password"
+                              }
+                              autoComplete="off"
+                              spellCheck={false}
+                              data-1p-ignore="true"
+                              data-lpignore="true"
+                              value={
+                                replacingWebhook
+                                  ? gatewaySecretDrafts[
+                                      `${gw.id}:webhookSecret`
+                                    ] ?? ""
+                                  : gw.webhookSecret || ""
+                              }
+                              onChange={(e) => {
+                                if (replacingWebhook) {
+                                  const key = `${gw.id}:webhookSecret`
+                                  setGatewaySecretDrafts((prev) => ({
+                                    ...prev,
+                                    [key]: e.target.value,
+                                  }))
+                                } else {
+                                  handleUpdateGatewayField(
+                                    gw.id,
+                                    "webhookSecret",
+                                    e.target.value,
+                                  )
+                                }
+                              }}
+                              onBlur={() => {
+                                if (!replacingWebhook)
+                                  handleCommitGatewayField(gw.id)
+                              }}
+                              placeholder="whsec_..."
+                              style={{
+                                width: "100%",
+                                padding: "8px 10px",
+                                borderRadius: "6px",
+                                border: "1px solid var(--border)",
+                                fontSize: "12px",
+                                fontFamily: "monospace",
+                                background: "var(--bg)",
+                                color: "var(--text)",
+                              }}
+                            />
+                          )}
+                          {(replacingWebhook ||
+                            (!gw.hasWebhookSecret && !!gw.webhookSecret)) && (
+                            <div
+                              style={{
+                                marginTop: "6px",
+                                display: "flex",
+                                alignItems: "center",
+                                gap: "8px",
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              {replacingWebhook && (
+                                <button
+                                  type="button"
+                                  className="primary"
+                                  disabled={
+                                    !gatewaySecretDrafts[
+                                      `${gw.id}:webhookSecret`
+                                    ]?.trim()
+                                  }
+                                  onClick={() =>
+                                    commitGatewaySecretDraft(
+                                      gw.id,
+                                      "webhookSecret",
+                                    )
+                                  }
+                                  style={{
+                                    fontSize: "11px",
+                                    padding: "5px 12px",
+                                    borderRadius: "4px",
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: "4px",
+                                    opacity: gatewaySecretDrafts[
+                                      `${gw.id}:webhookSecret`
+                                    ]?.trim()
+                                      ? 1
+                                      : 0.5,
+                                    cursor: gatewaySecretDrafts[
+                                      `${gw.id}:webhookSecret`
+                                    ]?.trim()
+                                      ? "pointer"
+                                      : "not-allowed",
+                                  }}
+                                >
+                                  <Save size={11} /> Save secret
+                                </button>
                               )}
-                              {showWebhook ? "Hide" : "Show"}
-                            </button>
-                          </div>
-                          <input
-                            aria-label="Webhook Secret"
-                            type={showWebhook ? "text" : "password"}
-                            value={storedWebhookMask ? "" : gw.webhookSecret || ""}
-                            onChange={(e) =>
-                              handleUpdateGatewayField(
-                                gw.id,
-                                "webhookSecret",
-                                e.target.value,
-                              )
-                            }
-                            onBlur={() => handleCommitGatewayField(gw.id)}
-                            placeholder={
-                              gw.hasWebhookSecret
-                                ? `Saved: ${storedWebhookMask || "••••••••"} — type a new secret to replace`
-                                : "whsec_..."
-                            }
-                            style={{
-                              width: "100%",
-                              padding: "8px 10px",
-                              borderRadius: "6px",
-                              border: "1px solid var(--border)",
-                              fontSize: "12px",
-                              fontFamily: "monospace",
-                              background: "var(--bg)",
-                              color: "var(--text)",
-                            }}
-                          />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const key = `${gw.id}:webhookSecret`
+                                  setRevealGatewayDraft((prev) => ({
+                                    ...prev,
+                                    [key]: !prev[key],
+                                  }))
+                                }}
+                                style={{
+                                  fontSize: "11px",
+                                  background: "transparent",
+                                  border: "none",
+                                  color: "var(--muted)",
+                                  cursor: "pointer",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: "4px",
+                                }}
+                              >
+                                {revealGatewayDraft[`${gw.id}:webhookSecret`] ? (
+                                  <EyeOff size={12} />
+                                ) : (
+                                  <Eye size={12} />
+                                )}
+                                {revealGatewayDraft[`${gw.id}:webhookSecret`]
+                                  ? "Hide what I typed"
+                                  : "Show what I typed"}
+                              </button>
+                            </div>
+                          )}
                         </div>
                         <div>
                           <label
@@ -6534,7 +6848,10 @@ export default function AdminPanel({
 
               <button
                 type="button"
-                onClick={() => setIsAddingCustomApi(!isAddingCustomApi)}
+                onClick={() => {
+                  setAddAccountTarget(null)
+                  setIsAddingCustomApi(!isAddingCustomApi)
+                }}
                 className="primary"
                 style={{
                   fontSize: "12px",
@@ -6568,6 +6885,7 @@ export default function AdminPanel({
                     apiModalBackdropPressRef.current
                   ) {
                     setIsAddingCustomApi(false)
+                    setAddAccountTarget(null)
                   }
                   apiModalBackdropPressRef.current = false
                 }}
@@ -6579,17 +6897,25 @@ export default function AdminPanel({
                       <Plus size={17} />
                     </span>
                     <div>
-                      <h3 id="custom-api-modal-title">Connect a free API</h3>
+                      <h3 id="custom-api-modal-title">
+                        {addAccountTarget
+                          ? `Add another account to ${addAccountTarget.name}`
+                          : "Connect a free API"}
+                      </h3>
                       <span className="api-modal-sub">
-                        Start from an existing provider template or wire up
-                        your own endpoint.
+                        {addAccountTarget
+                          ? "Paste another key for this provider. It joins the same quota pool and failover order."
+                          : "Start from an existing provider template or wire up your own endpoint."}
                       </span>
                     </div>
                   </div>
                   <button
                     type="button"
                     className="api-modal-close"
-                    onClick={() => setIsAddingCustomApi(false)}
+                    onClick={() => {
+                      setIsAddingCustomApi(false)
+                      setAddAccountTarget(null)
+                    }}
                     aria-label="Close"
                   >
                     <XCircle size={16} aria-hidden="true" />
@@ -6610,13 +6936,47 @@ export default function AdminPanel({
                   }}
                   onSubmit={async (e) => {
                     e.preventDefault()
-                    if (!newApiName.trim()) {
+                    if (!addAccountTarget && !newApiName.trim()) {
                       showToast("Please enter an API provider name.")
                       return
                     }
-                    const newId = `custom-${Date.now()}`
+                    const target = addAccountTarget
+                    // Selecting a real provider template keeps that provider so
+                    // the new row joins its quota rotation instead of becoming a
+                    // custom row that no tool reads.
+                    const resolvedProvider =
+                      target?.provider ??
+                      selectedApiTemplate?.provider ??
+                      "custom"
+                    const normalizeEndpoint = (value?: string) =>
+                      (value || "").trim().toLowerCase().replace(/\/+$/, "")
+                    const sharedAccounts = target
+                      ? cloudApis.filter((a) =>
+                          target.provider !== "custom"
+                            ? a.provider === target.provider
+                            : normalizeEndpoint(a.endpoint) ===
+                              normalizeEndpoint(target.endpoint),
+                        ).length
+                      : cloudApis.filter((a) => a.provider === resolvedProvider)
+                          .length
+                    const resolvedName = target
+                      ? `${target.name} · ${sharedAccounts + 1}`
+                      : resolvedProvider !== "custom" && sharedAccounts > 0
+                        ? `${newApiName.trim()} · ${sharedAccounts + 1}`
+                        : newApiName.trim()
+                    const resolvedCategory = (target?.category ??
+                      newApiCategory) as CloudApiConfig["category"]
+                    const resolvedEndpoint = target
+                      ? target.endpoint
+                      : newApiEndpoint.trim() || undefined
+                    const newId = `${
+                      resolvedProvider === "custom"
+                        ? "custom"
+                        : resolvedProvider
+                    }-${Date.now()}`
+
                     const existingCat = [...cloudApis]
-                      .filter((a) => a.category === newApiCategory)
+                      .filter((a) => a.category === resolvedCategory)
                       .sort((a, b) => a.priority - b.priority)
                     // A paid provider is only useful when it runs before the local
                     // engine, which has no quota and would otherwise absorb every
@@ -6628,24 +6988,25 @@ export default function AdminPanel({
                       ? localRow.priority
                       : existingCat.length + 1
                     const shifted = cloudApis.map((a) =>
-                      a.category === newApiCategory && a.priority >= newPriority
+                      a.category === resolvedCategory &&
+                      a.priority >= newPriority
                         ? { ...a, priority: a.priority + 1 }
                         : a,
                     )
 
                     const newApi: CloudApiConfig = {
                       id: newId,
-                      name: newApiName.trim(),
-                      provider: "custom",
-                      category: newApiCategory,
+                      name: resolvedName,
+                      provider: resolvedProvider as CloudApiConfig["provider"],
+                      category: resolvedCategory,
                       priority: newPriority,
                       enabled: true,
                       description:
                         "User-configured cloud API connected to Masterfilepro priority pool.",
-                      endpoint: newApiEndpoint.trim() || undefined,
+                      endpoint: resolvedEndpoint,
                       apiKey: newApiKey.trim() || undefined,
                       clientSecret: newApiSecret.trim() || undefined,
-                      monthlyQuota: Number(newApiQuota) || 1000,
+                      monthlyQuota: Number(newApiQuota) || target?.quota || 1000,
                       usedThisMonth: 0,
                       status: "active",
                       isFreeTier: true,
@@ -6655,15 +7016,26 @@ export default function AdminPanel({
                     setCloudApis(updated)
                     await saveCloudApis(updated)
                     setIsAddingCustomApi(false)
+                    setAddAccountTarget(null)
                     setNewApiName("")
                     setNewApiEndpoint("")
                     setNewApiKey("")
                     setNewApiSecret("")
-                    showToast(
-                      isDispatchableEndpoint(newApi.endpoint)
-                        ? `Connected "${newApi.name}" at Priority #${newPriority} — PDF compression can dispatch to it now. Move it up the rail to use it before Adobe or iLovePDF.`
-                        : `Connected "${newApi.name}" at Priority #${newPriority}. No request adapter for this endpoint yet, so tools keep using the built-in engines.`,
-                    )
+                    if (target) {
+                      showToast(
+                        `${newApi.name} added — ${sharedAccounts + 1} accounts now share ${target.name}'s quota pool.`,
+                      )
+                    } else if (resolvedProvider !== "custom") {
+                      showToast(
+                        `Connected "${newApi.name}" at Priority #${newPriority}. It joins the ${resolvedProvider} quota pool, so calls fail over between accounts.`,
+                      )
+                    } else {
+                      showToast(
+                        isDispatchableEndpoint(newApi.endpoint)
+                          ? `Connected "${newApi.name}" at Priority #${newPriority} — PDF compression can dispatch to it now. Move it up the rail to use it before Adobe or iLovePDF.`
+                          : `Connected "${newApi.name}" at Priority #${newPriority}. No request adapter for this endpoint yet, so tools keep using the built-in engines.`,
+                      )
+                    }
                   }}
                   className="api-modal-body"
                 >
@@ -6685,6 +7057,7 @@ export default function AdminPanel({
                               selected ? " is-selected" : ""
                             }`}
                             onClick={() => {
+                              setAddAccountTarget(null)
                               setNewApiName(template.name)
                               setNewApiCategory(template.category as any)
                               setNewApiQuota(template.quota)
@@ -6959,7 +7332,10 @@ export default function AdminPanel({
                     <button
                       type="button"
                       className="api-modal-btn"
-                      onClick={() => setIsAddingCustomApi(false)}
+                      onClick={() => {
+                        setIsAddingCustomApi(false)
+                        setAddAccountTarget(null)
+                      }}
                     >
                       Cancel
                     </button>
@@ -6967,8 +7343,8 @@ export default function AdminPanel({
                       type="submit"
                       className="primary api-modal-btn"
                     >
-                      <Check size={14} aria-hidden="true" /> Add to priority
-                      pool
+                      <Check size={14} aria-hidden="true" />{" "}
+                      {addAccountTarget ? "Add account" : "Add to priority pool"}
                     </button>
                   </div>
                 </form>
@@ -7019,7 +7395,7 @@ export default function AdminPanel({
                     quota > 0 ? Math.min(100, Math.round((used / quota) * 100)) : 0
 
                   return (
-                    <React.Fragment key={api.id}>
+                    <Fragment key={api.id}>
                       <div
                         role="listitem"
                         className={`api-pipeline-node failover-step ${
@@ -7154,7 +7530,7 @@ export default function AdminPanel({
                           aria-hidden="true"
                         />
                       )}
-                    </React.Fragment>
+                    </Fragment>
                   )
                 })}
 
@@ -7421,14 +7797,183 @@ export default function AdminPanel({
                 alignItems: "start",
               }}
             >
-              {cloudApis
-                .filter(
-                  (a) =>
-                    apiCategoryFilter === "all" ||
-                    a.category === apiCategoryFilter,
-                )
-                .sort((a, b) => a.priority - b.priority)
-                .map((api, index, filteredList) => {
+              {(() => {
+                const filtered = cloudApis
+                  .filter(
+                    (a) =>
+                      apiCategoryFilter === "all" ||
+                      a.category === apiCategoryFilter,
+                  )
+                  .sort((a, b) => a.priority - b.priority)
+
+                // Every saved key for one provider is one card; extra accounts
+                // widen the quota pool without adding another card to the page.
+                return groupApiAccounts(filtered).map((group) => {
+                  const groupCollapsed =
+                    collapsedApiGroups[group.key] === true
+                  const cloudAccounts = group.accounts.filter(
+                    (a) => a.provider !== "local" && a.enabled,
+                  )
+                  const pooledQuota = cloudAccounts.reduce(
+                    (sum, a) => sum + (a.monthlyQuota || 0),
+                    0,
+                  )
+                  const pooledUsed = cloudAccounts.reduce(
+                    (sum, a) => sum + (a.usedThisMonth || 0),
+                    0,
+                  )
+                  const pooledRemaining = Math.max(0, pooledQuota - pooledUsed)
+                  const canDeleteAccount = (account: CloudApiConfig) =>
+                    account.provider === "custom" ||
+                    group.accounts.length > 1
+
+                  return (
+                    <div
+                      key={group.key}
+                      style={{
+                        background: "var(--surface)",
+                        border: "1px solid var(--border)",
+                        borderRadius: "12px",
+                        padding: "14px 16px",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "12px",
+                        minWidth: 0,
+                        alignSelf: "start",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: "8px",
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: "8px",
+                            flexWrap: "wrap",
+                            minWidth: 0,
+                          }}
+                        >
+                          <strong style={{ fontSize: "14px" }}>
+                            {group.name}
+                          </strong>
+                          {group.accounts.length > 1 && (
+                            <span
+                              style={{
+                                fontSize: "10px",
+                                fontWeight: 700,
+                                padding: "2px 7px",
+                                borderRadius: "999px",
+                                background: "rgba(0,201,183,0.12)",
+                                border: "1px solid rgba(0,201,183,0.3)",
+                                color: "#00C9B7",
+                              }}
+                            >
+                              {group.accounts.length} accounts
+                            </span>
+                          )}
+                          {cloudAccounts.length > 0 && (
+                            <span
+                              style={{ fontSize: "11px", color: "var(--muted)" }}
+                            >
+                              {pooledQuota > 0
+                                ? `${pooledRemaining.toLocaleString()} of ${pooledQuota.toLocaleString()} pooled calls left`
+                                : "Unlimited pooled calls"}
+                            </span>
+                          )}
+                        </div>
+                        <div
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "6px",
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          {group.accounts.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setCollapsedApiGroups((prev) => ({
+                                  ...prev,
+                                  [group.key]: !groupCollapsed,
+                                }))
+                              }
+                              style={{
+                                fontSize: "11px",
+                                padding: "4px 9px",
+                                borderRadius: "6px",
+                                background: "var(--bg)",
+                                border: "1px solid var(--border)",
+                                color: "var(--muted)",
+                                cursor: "pointer",
+                              }}
+                            >
+                              {groupCollapsed
+                                ? "Show accounts"
+                                : "Hide accounts"}
+                            </button>
+                          )}
+                          {group.provider !== "local" && (
+                            <button
+                              type="button"
+                              title={`Add another key for ${group.name}`}
+                              onClick={() => {
+                                const first = group.accounts[0]
+                                setAddAccountTarget({
+                                  name: group.name,
+                                  provider: group.provider,
+                                  category: group.category,
+                                  endpoint: first.endpoint,
+                                  quota: first.monthlyQuota || 1000,
+                                })
+                                setNewApiName(group.name)
+                                setNewApiCategory(group.category as any)
+                                setNewApiQuota(first.monthlyQuota || 1000)
+                                setNewApiEndpoint(first.endpoint || "")
+                                setNewApiKey("")
+                                setNewApiSecret("")
+                                setIsAddingCustomApi(true)
+                              }}
+                              style={{
+                                fontSize: "11px",
+                                padding: "4px 9px",
+                                borderRadius: "6px",
+                                background: "rgba(0,201,183,0.12)",
+                                border: "1px solid rgba(0,201,183,0.35)",
+                                color: "#00C9B7",
+                                cursor: "pointer",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: "4px",
+                                fontWeight: 600,
+                              }}
+                            >
+                              <Plus size={11} /> Add account
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {!groupCollapsed && (
+                        <div
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: "10px",
+                          }}
+                        >
+                          {group.accounts.map((api) => {
+                            const index = filtered.findIndex(
+                              (a) => a.id === api.id,
+                            )
+                            const filteredList = filtered
                   const isFirst = index === 0
                   const isLast = index === filteredList.length - 1
                   // Priority is per category, so the dropdown must offer the
@@ -7439,7 +7984,6 @@ export default function AdminPanel({
                   const isTesting = testingApiId === api.id
                   const isSaving = savingApiId === api.id
                   const health = apiHealthResults[api.id]
-                  const showSecret = !!showApiSecrets[api.id]
                   const isEditing = editingApiId === api.id
                   const isExhausted =
                     api.monthlyQuota && api.usedThisMonth >= api.monthlyQuota
@@ -7456,22 +8000,17 @@ export default function AdminPanel({
                     <div
                       key={api.id}
                       style={{
-                        background: "var(--surface)",
+                        background: "var(--bg)",
                         border:
                           api.priority === 1
                             ? "1.5px solid #00C9B7"
                             : "1px solid var(--border)",
-                        borderRadius: "12px",
-                        padding: "16px 18px",
+                        borderRadius: "10px",
+                        padding: "12px 14px",
                         display: "flex",
                         flexDirection: "column",
-                        gap: "12px",
+                        gap: "10px",
                         minWidth: 0,
-                        alignSelf: "start",
-                        boxShadow:
-                          api.priority === 1
-                            ? "0 4px 20px rgba(0,201,183,0.08)"
-                            : "none",
                       }}
                     >
                       {/* Top Bar: Priority Rank + Reorder + Name + Dashboard Link + Enable Switch */}
@@ -7666,21 +8205,27 @@ export default function AdminPanel({
                             )}
                           </div>
 
-                          {/* Enable/Disable Toggle */}
-                          <label
+                          {/* Power = enable/disable switch; Trash = delete (custom rows only) */}
+                          <div
                             style={{
                               display: "inline-flex",
                               alignItems: "center",
                               gap: "6px",
-                              fontSize: "11px",
-                              cursor: "pointer",
                               flexShrink: 0,
                             }}
                           >
-                            <input
-                              type="checkbox"
-                              checked={api.enabled}
-                              onChange={async () => {
+                            <button
+                              type="button"
+                              title={
+                                api.enabled
+                                  ? `Disable ${api.name} (stops receiving traffic)`
+                                  : `Enable ${api.name}`
+                              }
+                              aria-label={
+                                api.enabled ? `Disable ${api.name}` : `Enable ${api.name}`
+                              }
+                              aria-pressed={api.enabled}
+                              onClick={async () => {
                                 const updated = cloudApis.map((a) =>
                                   a.id === api.id
                                     ? { ...a, enabled: !a.enabled }
@@ -7694,16 +8239,64 @@ export default function AdminPanel({
                                   }.`,
                                 )
                               }}
-                            />
-                            <span
                               style={{
-                                fontWeight: 600,
+                                width: "28px",
+                                height: "28px",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                borderRadius: "6px",
+                                border: `1px solid ${
+                                  api.enabled
+                                    ? "rgba(16,185,129,0.45)"
+                                    : "var(--border)"
+                                }`,
+                                background: api.enabled
+                                  ? "rgba(16,185,129,0.12)"
+                                  : "var(--bg)",
                                 color: api.enabled ? "#10b981" : "var(--muted)",
+                                cursor: "pointer",
                               }}
                             >
-                              {api.enabled ? "Enabled" : "Off"}
-                            </span>
-                          </label>
+                              <Power size={14} />
+                            </button>
+                            {canDeleteAccount(api) && (
+                              <button
+                                type="button"
+                                title={`Delete ${api.name}`}
+                                aria-label={`Delete ${api.name}`}
+                                onClick={async () => {
+                                  if (
+                                    !window.confirm(
+                                      `Delete "${api.name}" permanently?\n\nIts saved key is removed and it disappears from the pool. This cannot be undone.`,
+                                    )
+                                  ) {
+                                    return
+                                  }
+                                  const result = await deleteCloudApi(api.id)
+                                  showToast(
+                                    result.ok
+                                      ? result.message
+                                      : `Delete failed: ${result.message}`,
+                                  )
+                                }}
+                                style={{
+                                  width: "28px",
+                                  height: "28px",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  borderRadius: "6px",
+                                  border: "1px solid rgba(239,68,68,0.35)",
+                                  background: "rgba(239,68,68,0.08)",
+                                  color: "#ef4444",
+                                  cursor: "pointer",
+                                }}
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            )}
+                          </div>
                         </div>
 
                         {/* Description */}
@@ -7916,6 +8509,17 @@ export default function AdminPanel({
                                   }}
                                 />
                               </div>
+                              <p
+                                style={{
+                                  gridColumn: "1 / -1",
+                                  margin: 0,
+                                  fontSize: "10px",
+                                  color: "var(--muted)",
+                                }}
+                              >
+                                Leave a field blank to keep the saved credential; type
+                                a new value to replace it.
+                              </p>
                             </div>
                           ) : (
                             <div
@@ -7947,11 +8551,7 @@ export default function AdminPanel({
                                       color: "#00C9B7",
                                     }}
                                   >
-                                    {showSecret
-                                      ? api.apiKey
-                                      : api.apiKey
-                                        ? `${api.apiKey.substring(0, 8)}••••`
-                                        : "Not set"}
+                                    {api.apiKey ? "••••••••" : "Not set"}
                                   </code>
                                 </div>
                                 {api.clientSecret && (
@@ -7965,39 +8565,11 @@ export default function AdminPanel({
                                         color: "#3b82f6",
                                       }}
                                     >
-                                      {showSecret
-                                        ? api.clientSecret
-                                        : "••••••••"}
+                                      ••••••••
                                     </code>
                                   </div>
                                 )}
                               </div>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setShowApiSecrets((prev) => ({
-                                    ...prev,
-                                    [api.id]: !prev[api.id],
-                                  }))
-                                }
-                                style={{
-                                  background: "transparent",
-                                  border: "none",
-                                  color: "var(--muted)",
-                                  cursor: "pointer",
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: "3px",
-                                  fontSize: "10px",
-                                }}
-                              >
-                                {showSecret ? (
-                                  <EyeOff size={11} />
-                                ) : (
-                                  <Eye size={11} />
-                                )}
-                                {showSecret ? "Hide" : "Reveal"}
-                              </button>
                             </div>
                           )}
                         </div>
@@ -8053,14 +8625,17 @@ export default function AdminPanel({
                                 className="primary"
                                 disabled={isSaving}
                                 onClick={async () => {
+                                  const nextKey = editApiKeyInput.trim()
+                                  const nextSecret = editApiSecretInput.trim()
                                   const updated = cloudApis.map((a) => {
                                     if (a.id === api.id) {
                                       return {
                                         ...a,
-                                        apiKey: editApiKeyInput.trim(),
-                                        clientSecret:
-                                          editApiSecretInput.trim() ||
-                                          undefined,
+                                        // Blank means "unchanged"; the mask that
+                                        // came from the server is what keeps the
+                                        // stored credential from being cleared.
+                                        apiKey: nextKey || a.apiKey,
+                                        clientSecret: nextSecret || a.clientSecret,
                                         monthlyQuota: editApiQuotaInput,
                                       }
                                     }
@@ -8119,8 +8694,11 @@ export default function AdminPanel({
                                 type="button"
                                 onClick={() => {
                                   setEditingApiId(api.id)
-                                  setEditApiKeyInput(api.apiKey || "")
-                                  setEditApiSecretInput(api.clientSecret || "")
+                                  // The stored value is only ever a mask, so the
+                                  // box starts empty: anything typed is a
+                                  // replacement, and leaving it blank keeps the key.
+                                  setEditApiKeyInput("")
+                                  setEditApiSecretInput("")
                                   setEditApiQuotaInput(api.monthlyQuota || 500)
                                 }}
                                 style={{
@@ -8219,6 +8797,12 @@ export default function AdminPanel({
                     </div>
                   )
                 })}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })
+              })()}
             </div>
           </div>
         </div>
@@ -8927,6 +9511,262 @@ export default function AdminPanel({
                 </div>
               </div>
             </div>
+          </div>
+
+          {/* Visitor Traffic */}
+          <div className="admin-card">
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: "8px",
+                marginBottom: "14px",
+              }}
+            >
+              <div>
+                <h3 style={{ fontSize: "16px", margin: 0 }}>
+                  Visitor Traffic (Last 30 Days)
+                </h3>
+                <p
+                  style={{
+                    fontSize: "13px",
+                    color: "var(--muted)",
+                    margin: "4px 0 0 0",
+                  }}
+                >
+                  Anonymous app loads, one count per visit. No names, accounts
+                  or IP addresses are stored.
+                </p>
+              </div>
+              <span
+                style={{
+                  fontSize: "12.5px",
+                  fontWeight: 600,
+                  padding: "4px 10px",
+                  borderRadius: "999px",
+                  background: "rgba(0, 201, 183, 0.12)",
+                  color: "#0f766e",
+                  border: "1px solid rgba(0, 201, 183, 0.35)",
+                }}
+              >
+                {insightsData?.totals?.visits ?? 0} visits ·{" "}
+                {insightsData?.totals?.avgVisitsPerDay ?? 0}/day
+              </span>
+            </div>
+            {(() => {
+              const days = insightsData?.visitsByDay || []
+              const total = insightsData?.totals?.visits ?? 0
+              if (!days.length || total === 0) {
+                return (
+                  <p style={{ fontSize: "13px", color: "var(--muted)", margin: 0 }}>
+                    No visits recorded in the last 30 days yet. Traffic will
+                    appear here as people open the app.
+                  </p>
+                )
+              }
+              const max = Math.max(1, ...days.map((entry) => entry.count))
+              const busiest = days.reduce(
+                (best, entry) => (entry.count > best.count ? entry : best),
+                days[0],
+              )
+              return (
+                <div>
+                  <div
+                    role="img"
+                    aria-label={`Visits per day for the last 30 days, ${total} visits total, busiest day ${busiest.day} with ${busiest.count}`}
+                    style={{
+                      display: "flex",
+                      alignItems: "flex-end",
+                      gap: "3px",
+                      height: "140px",
+                      padding: "0 2px",
+                    }}
+                  >
+                    {days.map((entry) => (
+                      <div
+                        key={entry.day}
+                        title={`${entry.day}: ${entry.count} visit${entry.count === 1 ? "" : "s"}`}
+                        style={{
+                          flex: 1,
+                          height: "100%",
+                          display: "flex",
+                          flexDirection: "column",
+                          justifyContent: "flex-end",
+                        }}
+                      >
+                        <div
+                          style={{
+                            height: entry.count
+                              ? `${Math.max(4, (entry.count / max) * 100)}%`
+                              : "3px",
+                            borderRadius: "3px 3px 0 0",
+                            background: entry.count
+                              ? "linear-gradient(180deg, #00C9B7, #0e7490)"
+                              : "var(--border)",
+                          }}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      gap: "12px",
+                      flexWrap: "wrap",
+                      fontSize: "12.5px",
+                      color: "var(--muted)",
+                      marginTop: "8px",
+                    }}
+                  >
+                    <span>{days[0]?.day}</span>
+                    <span>
+                      Busiest: <strong style={{ color: "var(--text)" }}>{busiest.day}</strong>{" "}
+                      ({busiest.count})
+                    </span>
+                    <span>{days[days.length - 1]?.day}</span>
+                  </div>
+                </div>
+              )
+            })()}
+          </div>
+
+          {/* Tool Usage Funnel & Top Tools */}
+          <div className="admin-card">
+            <h3 style={{ fontSize: "16px", margin: "0 0 6px 0" }}>
+              Tool Usage Funnel &amp; Top Tools
+            </h3>
+            <p
+              style={{
+                fontSize: "13px",
+                color: "var(--muted)",
+                margin: "0 0 16px 0",
+              }}
+            >
+              How far people get from opening a tool to downloading the result.
+            </p>
+            {(() => {
+              const totals = insightsData?.totals
+              const opened = totals?.opened ?? 0
+              const rows = [
+                { label: "Tools opened", value: totals?.opened ?? 0, color: "#00C9B7" },
+                { label: "File added", value: totals?.filesAdded ?? 0, color: "#0891b2" },
+                { label: "Result ready", value: totals?.results ?? 0, color: "#2563eb" },
+                { label: "Downloaded", value: totals?.downloads ?? 0, color: "#06204D" },
+              ]
+              if (opened === 0) {
+                return (
+                  <p style={{ fontSize: "13px", color: "var(--muted)", margin: 0 }}>
+                    No tool usage recorded in the last 30 days yet.
+                  </p>
+                )
+              }
+              return (
+                <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                  {rows.map((row) => (
+                    <div
+                      key={row.label}
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "130px 1fr 120px",
+                        alignItems: "center",
+                        gap: "10px",
+                        fontSize: "13px",
+                      }}
+                    >
+                      <span style={{ color: "var(--muted)" }}>{row.label}</span>
+                      <div
+                        style={{
+                          height: "14px",
+                          borderRadius: "7px",
+                          background: "var(--bg)",
+                          border: "1px solid var(--border)",
+                          overflow: "hidden",
+                        }}
+                      >
+                        <div
+                          style={{
+                            width: `${(row.value / opened) * 100}%`,
+                            height: "100%",
+                            background: row.color,
+                            transition: "width 0.3s ease",
+                          }}
+                        />
+                      </div>
+                      <span style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                        <strong>{row.value}</strong>{" "}
+                        <span style={{ color: "var(--muted)" }}>
+                          ({Math.round((row.value / opened) * 100)}%)
+                        </span>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )
+            })()}
+
+            {(() => {
+              const topTools = [...(insightsData?.tools || [])]
+                .filter((row) => row.opened > 0)
+                .sort((a, b) => b.opened - a.opened)
+                .slice(0, 8)
+              if (!topTools.length) return null
+              const maxOpened = Math.max(1, ...topTools.map((row) => row.opened))
+              return (
+                <div style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "18px" }}>
+                  <div style={{ fontSize: "13px", fontWeight: 600, color: "var(--muted)" }}>
+                    Most used tools
+                  </div>
+                  {topTools.map((row) => (
+                    <div
+                      key={row.toolId}
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "170px 1fr 150px",
+                        alignItems: "center",
+                        gap: "10px",
+                        fontSize: "13px",
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontWeight: 600,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={row.toolId}
+                      >
+                        {row.toolId}
+                      </span>
+                      <div
+                        style={{
+                          height: "14px",
+                          borderRadius: "7px",
+                          background: "var(--bg)",
+                          border: "1px solid var(--border)",
+                          overflow: "hidden",
+                        }}
+                      >
+                        <div
+                          style={{
+                            width: `${(row.opened / maxOpened) * 100}%`,
+                            height: "100%",
+                            background: "linear-gradient(90deg, #00C9B7, #0891b2)",
+                            transition: "width 0.3s ease",
+                          }}
+                        />
+                      </div>
+                      <span style={{ textAlign: "right", whiteSpace: "nowrap", color: "var(--muted)" }}>
+                        {row.opened} opens · {row.resultRate}% done
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )
+            })()}
           </div>
 
           {/* Visual Reactions Chart & Per-Tool Breakdown Graph */}
@@ -9751,25 +10591,36 @@ export default function AdminPanel({
 
               <button
                 type="button"
-                onClick={() => {
-                  const backup = {
-                    admin: getAdminConfig(),
-                    users: userList,
-                    exportedAt: new Date().toISOString(),
-                    engine: "Masterfilepro Database",
+                title="Full database dump (SQL). Contains account data and API keys — store it privately."
+                onClick={async () => {
+                  try {
+                    const backupRes = await fetch("/api/db/backup", {
+                      headers: authHeaders(),
+                    })
+                    if (!backupRes.ok) {
+                      const problem = await backupRes.json().catch(() => null)
+                      throw new Error(
+                        problem?.error || `Backup failed (${backupRes.status})`,
+                      )
+                    }
+                    const blob = await backupRes.blob()
+                    const disposition =
+                      backupRes.headers.get("Content-Disposition") || ""
+                    const filename =
+                      /filename="([^"]+)"/.exec(disposition)?.[1] ||
+                      `masterfilepro-${new Date().toISOString().slice(0, 10)}.sql`
+                    const url = URL.createObjectURL(blob)
+                    const link = document.createElement("a")
+                    link.href = url
+                    link.download = filename
+                    document.body.appendChild(link)
+                    link.click()
+                    document.body.removeChild(link)
+                    URL.revokeObjectURL(url)
+                    showToast("Full SQL backup downloaded. Store it privately.")
+                  } catch (err: any) {
+                    showToast("Backup failed: " + err.message)
                   }
-                  const blob = new Blob([JSON.stringify(backup, null, 2)], {
-                    type: "application/json",
-                  })
-                  const url = URL.createObjectURL(blob)
-                  const link = document.createElement("a")
-                  link.href = url
-                  link.download = `masterfilepro-database-backup-${Date.now()}.json`
-                  document.body.appendChild(link)
-                  link.click()
-                  document.body.removeChild(link)
-                  URL.revokeObjectURL(url)
-                  showToast("Database backup downloaded successfully.")
                 }}
                 style={{
                   fontSize: "12px",
@@ -9784,7 +10635,7 @@ export default function AdminPanel({
                   cursor: "pointer",
                 }}
               >
-                <Database size={13} /> Export Database Backup (.json)
+                <Download size={13} /> Download SQL Backup
               </button>
             </div>
           </div>

@@ -131,6 +131,25 @@ export function isPrivateAddress(input: string): boolean {
 
 type ResolvedAddress = { address: string; family: number }
 
+// net calls this with { all: true } whenever autoSelectFamily is enabled (the
+// Node 20+ default) and expects an array back; the single-address form is still
+// used otherwise. Returning only one shape made every pinned probe fail with
+// ERR_INVALID_IP_ADDRESS before it connected.
+export function pinnedLookupFor(pinned: ResolvedAddress) {
+  return (
+    _hostname: string,
+    options: { all?: boolean },
+    callback: (
+      error: null,
+      address: string | ResolvedAddress[],
+      family?: number,
+    ) => void,
+  ) => {
+    if (options?.all) callback(null, [{ address: pinned.address, family: pinned.family }])
+    else callback(null, pinned.address, pinned.family)
+  }
+}
+
 function requestOnce(
   target: URL,
   method: string,
@@ -146,11 +165,7 @@ function requestOnce(
     // The connection dials the address that was already validated, while Node still
     // sends the original Host header and TLS SNI. That closes the window where a
     // second DNS answer could point the same name at a private address.
-    const pinnedLookup = pinned
-      ? (_hostname: string, _options: unknown, callback: (error: null, address: string, family: number) => void) => {
-          callback(null, pinned.address, pinned.family)
-        }
-      : undefined
+    const pinnedLookup = pinned ? pinnedLookupFor(pinned) : undefined
 
     const agent = isHttps
       ? new https.Agent({ keepAlive: false, lookup: pinnedLookup as any })
@@ -416,6 +431,17 @@ export const PROVIDER_SPECS: Record<string, ProviderSpec> = {
   },
 }
 
+// Rows the operator saved as provider "custom" still point at real vendors, so a
+// bare HEAD probe (which POST-only paths answer with 404) made them look broken
+// even with a valid key. Declared providers keep their strict host check; only
+// unknown provider names fall back to matching the host suffix.
+export function resolveProviderSpec(provider: unknown, hostname: string): ProviderSpec | null {
+  const host = hostname.toLowerCase()
+  const declared = typeof provider === "string" ? PROVIDER_SPECS[provider] : undefined
+  if (declared) return host.endsWith(declared.hostSuffix) ? declared : null
+  return Object.values(PROVIDER_SPECS).find((entry) => host.endsWith(entry.hostSuffix)) ?? null
+}
+
 export default async function handler(req: any, res: any) {
   // Operator-connected providers are dispatched through this same function so the
   // Hobby plan's twelve-function ceiling is not exceeded. Imported lazily so the
@@ -532,12 +558,7 @@ export default async function handler(req: any, res: any) {
     const start = Date.now()
 
     let verdict: { status: number; timedOut: boolean; error: string; snippet: string }
-    const spec =
-      typeof body.provider === "string" &&
-      PROVIDER_SPECS[body.provider] &&
-      hostname.endsWith(PROVIDER_SPECS[body.provider].hostSuffix)
-        ? PROVIDER_SPECS[body.provider]
-        : null
+    const spec = resolveProviderSpec(body.provider, hostname)
 
     let hasCredentials = false
 

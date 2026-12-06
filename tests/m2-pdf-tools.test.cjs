@@ -410,35 +410,40 @@ test("M2 signPDF: rejects when neither signature image nor signer name is provid
 // SUITE 6: securePDF
 // ============================================================================
 
-test("M2 securePDF: lock mode secures document with password token and header", async () => {
+test("M2 securePDF: lock mode encrypts the PDF into a .mfpro container", async () => {
   const { securePDF } = loadServices()
   const pdfFile = await createTestPDF(2, "Board Briefing")
+  const original = new Uint8Array(await pdfFile.arrayBuffer())
   const result = await securePDF(pdfFile, {
     action: "lock",
     password: "VaultPassword999",
     permissions: { preventPrinting: true, preventCopying: true },
   })
 
-  assert.equal(result.name, `secured-${pdfFile.name}`)
-  const reloaded = await PDFDocument.load(await result.blob.arrayBuffer())
-  assert.ok(reloaded.getTitle().startsWith("[Secured] "))
-  assert.ok(reloaded.getSubject().startsWith("Masterfilepro-Protected:"))
-  const keywords = reloaded.getKeywords()
-  assert.ok(keywords.includes("masterfilepro:secured=true"))
+  assert.equal(result.name, `${pdfFile.name}.mfpro`)
+  assert.equal(result.blob.type, "application/octet-stream")
+  const bytes = new Uint8Array(await result.blob.arrayBuffer())
+  assert.equal(new TextDecoder().decode(bytes.slice(0, 8)), "MFPRENC1")
+  assert.ok(bytes.length > original.length)
+  // The locked copy must not be a readable PDF until it is unlocked
+  await assert.rejects(async () => PDFDocument.load(bytes))
 })
 
-test("M2 securePDF: unlock mode with matching password successfully removes protection", async () => {
+test("M2 securePDF: unlock mode decrypts a .mfpro file back to the original PDF", async () => {
   const { securePDF } = loadServices()
   const pdfFile = await createTestPDF(1, "Confidential Financials")
+  const original = new Uint8Array(await pdfFile.arrayBuffer())
 
   // 1. Lock document
   const lockedRes = await securePDF(pdfFile, {
     action: "lock",
     password: "SecurityKey123",
   })
-  const lockedFile = new File([await lockedRes.blob.arrayBuffer()], "locked.pdf", {
-    type: "application/pdf",
-  })
+  const lockedFile = new File(
+    [await lockedRes.blob.arrayBuffer()],
+    "confidential.pdf.mfpro",
+    { type: "application/octet-stream" },
+  )
 
   // 2. Unlock document with correct password
   const unlockedRes = await securePDF(lockedFile, {
@@ -446,9 +451,51 @@ test("M2 securePDF: unlock mode with matching password successfully removes prot
     password: "SecurityKey123",
   })
 
-  const reloaded = await PDFDocument.load(await unlockedRes.blob.arrayBuffer())
-  assert.equal(reloaded.getSubject(), "")
-  assert.doesNotMatch(reloaded.getTitle() || "", /^\[Secured\] /)
+  assert.equal(unlockedRes.name, "confidential.pdf")
+  assert.equal(unlockedRes.blob.type, "application/pdf")
+  const restored = new Uint8Array(await unlockedRes.blob.arrayBuffer())
+  assert.deepEqual(restored, original)
+})
+
+test("M2 securePDF: unlock rejects a PDF that has no Masterfile Pro lock", async () => {
+  const { securePDF } = loadServices()
+  const pdfFile = await createTestPDF(1)
+
+  await assert.rejects(
+    async () => securePDF(pdfFile, { action: "unlock", password: "whatever123" }),
+    /no Masterfile Pro lock/,
+  )
+})
+
+test("M2 securePDF: lock mode refuses files that are not PDFs", async () => {
+  const { securePDF } = loadServices()
+  const renamedText = new File(["plain text pretending to be a pdf"], "notes.pdf", {
+    type: "application/pdf",
+  })
+  await assert.rejects(
+    async () => securePDF(renamedText, { action: "lock", password: "VaultPassword999" }),
+    /Only PDF documents can be locked/,
+  )
+
+  const containerBytes = new Uint8Array(64)
+  containerBytes.set(new TextEncoder().encode("MFPRENC1"))
+  const alreadyLocked = new File([containerBytes], "already.mfpro", {
+    type: "application/octet-stream",
+  })
+  await assert.rejects(
+    async () => securePDF(alreadyLocked, { action: "lock", password: "VaultPassword999" }),
+    /Only PDF documents can be locked/,
+  )
+})
+
+test("M2 securePDF: unlock of a non-PDF file fails with a clear message", async () => {
+  const { securePDF } = loadServices()
+  const textFile = new File(["just some notes"], "notes.txt", { type: "text/plain" })
+
+  await assert.rejects(
+    async () => securePDF(textFile, { action: "unlock", password: "whatever123" }),
+    /isn't a PDF or a Masterfile Pro locked document/,
+  )
 })
 
 test("M2 securePDF: documents stamped with the pre-rename FluxKit marker still unlock", async () => {

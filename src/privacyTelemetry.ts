@@ -101,6 +101,14 @@ function post(path: string, payload: FunnelPayload | FeedbackPayload): Promise<b
   return request
 }
 
+// One visit per app load: issuing the token is what records the visit server-side.
+export function recordSiteVisit(): void {
+  if (!enabled || typeof fetch !== "function" || !currentVisitId()) return
+  const request = transportQueue.then(() => ensureVisitToken())
+  transportQueue = request.catch(() => false)
+  void request
+}
+
 export function trackToolEvent(stage: FunnelStage, toolId: string): void {
   if (!enabled || !isFunnelStage(stage) || !isToolId(toolId)) return
   const key = `${toolId}:${stage}`

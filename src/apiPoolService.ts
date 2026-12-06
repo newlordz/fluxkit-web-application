@@ -1203,6 +1203,38 @@ export async function syncCloudApisWithServer(): Promise<CloudApiConfig[]> {
   return getCloudApis()
 }
 
+/**
+ * Removes an operator-connected ("custom") row from the pool for good. Built-in
+ * catalog providers are refused server-side; disable them instead.
+ */
+
+export async function deleteCloudApi(id: string): Promise<{ ok: boolean; message: string }> {
+  const res = await fetch("/api/db/apis", {
+    method: "DELETE",
+    headers: { ...authHeaders(), "Content-Type": "application/json" },
+    body: JSON.stringify({ id }),
+  }).catch(() => null)
+
+  const data = await res?.json().catch(() => null)
+
+  if (!res || !res.ok || !data?.ok) {
+    return { ok: false, message: data?.error || "Could not remove that provider." }
+  }
+
+  const list = getCloudApis().filter((api) => api.id !== id)
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(list))
+
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent("masterfilepro-apis-updated", {
+        detail: { apis: list },
+      }),
+    )
+  }
+
+  return { ok: true, message: data.message || "Provider removed from the pool." }
+}
+
 if (typeof window !== "undefined") {
   ;(window as any).__masterfileproApiPool = {
     getNextAvailableApi,

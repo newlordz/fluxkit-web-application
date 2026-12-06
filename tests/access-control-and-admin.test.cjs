@@ -359,6 +359,55 @@ test("Tier 1 - F5: Pro Tool Access Gating restricts unapproved users and display
   }
 })
 
+test("Expired Pro expiry re-locks a Pro tool in the client gate", (t) => {
+  if (!hasModule("adminService")) {
+    t.skip("Module src/adminService.ts not yet implemented (Milestone 2)")
+    return
+  }
+
+  const harness = createHarness({ hash: "ocr" })
+  const admin = harness.load("adminService")
+  admin.setToolTier("ocr", "pro")
+
+  const base = {
+    id: "usr_lapsed",
+    name: "Lapsed Member",
+    email: "lapsed@masterfilepro.com",
+    role: "user",
+    subscriptionTier: "pro",
+    proStatus: "active",
+    createdAt: new Date().toISOString(),
+    lastLoginAt: new Date().toISOString(),
+  }
+
+  assert.equal(
+    admin.canUserAccessTool("ocr", {
+      ...base,
+      proExpiresAt: new Date(Date.now() - 86_400_000).toISOString(),
+    }),
+    false,
+    "a past proExpiresAt must re-lock the tool even if the row still says active",
+  )
+  assert.equal(
+    admin.canUserAccessTool("ocr", {
+      ...base,
+      proExpiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    }),
+    true,
+    "a future proExpiresAt stays unlocked",
+  )
+  assert.equal(
+    admin.canUserAccessTool("ocr", { ...base, proExpiresAt: "not-a-date" }),
+    false,
+    "an unreadable expiry fails closed",
+  )
+  assert.equal(
+    admin.canUserAccessTool("ocr", base),
+    true,
+    "a missing expiry means a permanent grant",
+  )
+})
+
 test("Tier 1 - F6: Simulated Payment Activation grants active Pro status", (t) => {
   if (!hasModule("adminService")) {
     t.skip("Module src/adminService.ts not yet implemented (Milestone 2)")
@@ -535,7 +584,7 @@ test("Tier 1 - F9: Admin Dashboard Access Control renders Admin Panel for admin"
   assert.match(html, /Tool Tier|User Approval|Page Manager|Admin/i)
 })
 
-test("Tier 1 - F9b: Payment gateway cards hide secret inputs by default with Show/Hide controls", (t) => {
+test("Tier 1 - F9b: Payment gateway cards show only a stored mask and a Replace control", (t) => {
   if (!hasModule("AdminPanel")) {
     t.skip("Module src/AdminPanel.tsx not yet implemented (Milestone 3)")
     return
@@ -587,15 +636,22 @@ test("Tier 1 - F9b: Payment gateway cards hide secret inputs by default with Sho
 
   assert.match(html, /Payment Gateways/i)
 
-  const secretInput = html.match(/<input[^>]*aria-label="Secret Key"[^>]*>/)?.[0]
-  assert.ok(secretInput, "expected the secret key input to render")
-  assert.match(secretInput, /type="password"/)
-
-  const webhookInput = html.match(/<input[^>]*aria-label="Webhook Secret"[^>]*>/)?.[0]
-  assert.ok(webhookInput, "expected the webhook secret input to render")
-  assert.match(webhookInput, /type="password"/)
-
-  assert.match(html, />Show</, "secret inputs need a Show/Hide control")
+  // Startup scrubs any cached credential, so a gateway with a stored key can only
+  // show a mask. It renders that mask as read-only text plus an explicit Replace
+  // action, never a reveal toggle that would have nothing to reveal.
+  assert.match(html, /Replace key/, "secret needs an explicit Replace control")
+  assert.match(html, /Replace secret/, "webhook needs an explicit Replace control")
+  assert.match(
+    html,
+    /color:var\(--muted\)">••••••••<\/div>/,
+    "expected the stored key to render as read-only masked text",
+  )
+  assert.doesNotMatch(
+    html,
+    /<input[^>]*(value|placeholder)="[^"]*•/,
+    "no input may carry a masked credential as its value",
+  )
+  assert.doesNotMatch(html, />Show</, "a stored mask cannot be revealed, so no Show control")
   assert.match(html, /pk_test_render_check_123/)
   // The local cache is scrubbed of secrets at import, so no stored key may reach markup.
   assert.doesNotMatch(html, /render_check_secret|abcd/)

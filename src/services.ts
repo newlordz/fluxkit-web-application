@@ -3826,6 +3826,130 @@ const PROTECTED_MARKER = "Masterfilepro-Protected:"
 
 const LEGACY_PROTECTED_MARKERS = ["FluxKit-Protected:"]
 
+// Locked files are encrypted containers (AES-256-GCM, PBKDF2-derived key) that
+// only this tool can reopen. The marker keeps them distinguishable from PDFs.
+const ENCRYPTED_MAGIC = "MFPRENC1"
+
+const ENCRYPTED_FILE_EXTENSION = ".mfpro"
+
+const PBKDF2_ITERATIONS = 310000
+
+const ENCRYPTION_HEADER_BYTES = 8 + 4 + 16 + 12
+
+async function derivePdfKey(
+  password: string,
+
+  salt: Uint8Array<ArrayBuffer>,
+
+  iterations: number,
+): Promise<CryptoKey> {
+  const material = await crypto.subtle.importKey(
+    "raw",
+
+    new TextEncoder().encode(password),
+
+    "PBKDF2",
+
+    false,
+
+    ["deriveKey"],
+  )
+
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", hash: "SHA-256", salt, iterations },
+
+    material,
+
+    { name: "AES-GCM", length: 256 },
+
+    false,
+
+    ["encrypt", "decrypt"],
+  )
+}
+
+async function encryptPdfBytes(
+  bytes: Uint8Array<ArrayBuffer>,
+
+  password: string,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const salt = crypto.getRandomValues(new Uint8Array(16))
+
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+
+  const key = await derivePdfKey(password, salt, PBKDF2_ITERATIONS)
+
+  const ciphertext = new Uint8Array(
+    await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, bytes),
+  )
+
+  const container = new Uint8Array(ENCRYPTION_HEADER_BYTES + ciphertext.length)
+
+  container.set(new TextEncoder().encode(ENCRYPTED_MAGIC), 0)
+
+  new DataView(container.buffer).setUint32(8, PBKDF2_ITERATIONS)
+
+  container.set(salt, 12)
+
+  container.set(iv, 28)
+
+  container.set(ciphertext, ENCRYPTION_HEADER_BYTES)
+
+  return container
+}
+
+function readEncryptedContainer(bytes: Uint8Array<ArrayBuffer>): {
+  iterations: number
+
+  salt: Uint8Array<ArrayBuffer>
+
+  iv: Uint8Array<ArrayBuffer>
+
+  ciphertext: Uint8Array<ArrayBuffer>
+} | null {
+  if (bytes.length <= ENCRYPTION_HEADER_BYTES) return null
+
+  if (new TextDecoder().decode(bytes.slice(0, 8)) !== ENCRYPTED_MAGIC) {
+    return null
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+
+  return {
+    iterations: view.getUint32(8),
+
+    salt: bytes.slice(12, 28),
+
+    iv: bytes.slice(28, 40),
+
+    ciphertext: bytes.slice(ENCRYPTION_HEADER_BYTES),
+  }
+}
+
+function unlockedFileName(name: string): string {
+  if (!name.endsWith(ENCRYPTED_FILE_EXTENSION)) return `unlocked-${name}`
+
+  const base = name.slice(0, -ENCRYPTED_FILE_EXTENSION.length)
+
+  return /\.[a-z0-9]{2,6}$/i.test(base) ? base : `${base}.pdf`
+}
+
+function looksLikePdf(bytes: Uint8Array): boolean {
+  const limit = Math.min(bytes.length, 1024)
+  for (let i = 0; i + 5 <= limit; i += 1) {
+    if (
+      bytes[i] === 0x25 &&
+      bytes[i + 1] === 0x50 &&
+      bytes[i + 2] === 0x44 &&
+      bytes[i + 3] === 0x46 &&
+      bytes[i + 4] === 0x2d
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 export async function securePDF(
   file: File,
 
@@ -3833,105 +3957,104 @@ export async function securePDF(
 ): Promise<OutputResult> {
   if (!file) throw new Error("Select a PDF to protect or unlock.")
 
-  const pdf = await PDFDocument.load(await file.arrayBuffer(), {
-    ignoreEncryption: true,
-  })
+  const rawBytes = new Uint8Array(await file.arrayBuffer())
 
   if (options.action === "lock") {
+    if (!looksLikePdf(rawBytes)) {
+      throw new Error("Only PDF documents can be locked.")
+    }
+
     if (!options.password || options.password.length < 4) {
       throw new Error("Security password must be at least 4 characters.")
     }
 
-    const hash = await computeSha256(options.password)
-
-    pdf.setSubject(`${PROTECTED_MARKER}${hash}`)
-
-    pdf.setKeywords([
-      "masterfilepro:secured=true",
-
-      `preventPrinting=${!!options.permissions?.preventPrinting}`,
-
-      `preventCopying=${!!options.permissions?.preventCopying}`,
-
-      `preventModification=${!!options.permissions?.preventModification}`,
-    ])
-
-    const currentTitle = pdf.getTitle() || file.name
-
-    if (!currentTitle.startsWith("[Secured] ")) {
-      pdf.setTitle(`[Secured] ${currentTitle}`)
-    }
-
-    const pages = pdf.getPages()
-
-    if (pages.length > 0) {
-      const firstPage = pages[0]
-
-      const { width, height } = firstPage.getSize()
-
-      const fontBold = await pdf.embedFont(StandardFonts.HelveticaBold)
-
-      firstPage.drawRectangle({
-        x: 0,
-
-        y: height - 22,
-
-        width,
-
-        height: 22,
-
-        color: rgb(0.12, 0.15, 0.22),
-      })
-
-      firstPage.drawText("SECURED DOCUMENT - MASTERFILE PRO PROTECTION", {
-        x: 20,
-
-        y: height - 15,
-
-        size: 8,
-
-        font: fontBold,
-
-        color: rgb(0.9, 0.92, 0.98),
-      })
-    }
-
-    const pdfBytes = await pdf.save()
+    const encrypted = await encryptPdfBytes(rawBytes, options.password)
 
     return {
-      name: `secured-${file.name}`,
+      name: `${file.name}${ENCRYPTED_FILE_EXTENSION}`,
 
-      blob: new Blob([new Uint8Array(pdfBytes)], {
-        type: "application/pdf",
-      }),
+      blob: new Blob([encrypted], { type: "application/octet-stream" }),
     }
   }
 
   if (options.action === "unlock") {
+    const container = readEncryptedContainer(rawBytes)
+
+    if (container) {
+      if (container.iterations < 100000 || container.iterations > 2000000) {
+        throw new Error(
+          "This file isn't a valid Masterfile Pro locked document.",
+        )
+      }
+
+      const key = await derivePdfKey(
+        options.password || "",
+
+        container.salt,
+
+        container.iterations,
+      )
+
+      let plain: ArrayBuffer
+
+      try {
+        plain = await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv: container.iv },
+
+          key,
+
+          container.ciphertext,
+        )
+      } catch {
+        throw new Error("Incorrect password. Unable to unlock document.")
+      }
+
+      return {
+        name: unlockedFileName(file.name),
+
+        blob: new Blob([plain], { type: "application/pdf" }),
+      }
+    }
+
+    // Legacy stamp-only files carry their hash in the PDF subject metadata.
+    let pdf: PDFDocument
+
+    try {
+      pdf = await PDFDocument.load(rawBytes, { ignoreEncryption: true })
+    } catch {
+      throw new Error("This file isn't a PDF or a Masterfile Pro locked document.")
+    }
+
     const subject = pdf.getSubject() || ""
 
     const marker = [PROTECTED_MARKER, ...LEGACY_PROTECTED_MARKERS].find((m) =>
       subject.startsWith(m),
     )
 
-    if (marker) {
-      const expectedHash = subject.slice(marker.length).trim()
+    if (!marker) {
+      throw new Error(
+        pdf.isEncrypted
+          ? "This PDF is locked by another app. Masterfile Pro can only unlock files it encrypted."
+          : "This PDF has no Masterfile Pro lock to remove.",
+      )
+    }
 
-      const enteredHash = await computeSha256(options.password || "")
+    const expectedHash = subject.slice(marker.length).trim()
 
-      if (enteredHash !== expectedHash) {
-        throw new Error("Incorrect password. Unable to unlock document.")
-      }
+    const enteredHash = await computeSha256(options.password || "")
 
-      pdf.setSubject("")
+    if (enteredHash !== expectedHash) {
+      throw new Error("Incorrect password. Unable to unlock document.")
+    }
 
-      pdf.setKeywords([])
+    pdf.setSubject("")
 
-      const currentTitle = pdf.getTitle() || ""
+    pdf.setKeywords([])
 
-      if (currentTitle.startsWith("[Secured] ")) {
-        pdf.setTitle(currentTitle.replace("[Secured] ", ""))
-      }
+    const currentTitle = pdf.getTitle() || ""
+
+    if (currentTitle.startsWith("[Secured] ")) {
+      pdf.setTitle(currentTitle.replace("[Secured] ", ""))
     }
 
     const pdfBytes = await pdf.save()

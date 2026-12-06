@@ -75,9 +75,10 @@ function createResponse() {
   }
 }
 
-function createInsightsDb() {
+function createInsightsDb(options = {}) {
   const events = []
   const feedback = []
+  const visits = []
   const rateLimits = new Map()
   const statements = []
   const sql = async (text, params = []) => {
@@ -98,6 +99,31 @@ function createInsightsDb() {
         if (Date.now() - feedback[index].created_at >= 90 * 86_400_000) feedback.splice(index, 1)
       }
       return []
+    }
+    if (text.includes("delete from site_visits where created_at")) {
+      for (let index = visits.length - 1; index >= 0; index -= 1) {
+        if (Date.now() - visits[index].created_at >= 90 * 86_400_000) visits.splice(index, 1)
+      }
+      return []
+    }
+    if (text.includes("to_regclass('site_visits')")) {
+      return [{ name: options.siteVisitsTable === false ? null : "site_visits" }]
+    }
+    if (text.includes("insert into site_visits")) {
+      if (!visits.some((visit) => visit.visit_id === params[0])) {
+        visits.push({ visit_id: params[0], created_at: Date.now() })
+      }
+      return []
+    }
+    if (text.includes("from site_visits")) {
+      const days = new Map()
+      for (const visit of visits) {
+        const day = new Date(visit.created_at).toISOString().slice(0, 10)
+        days.set(day, (days.get(day) || 0) + 1)
+      }
+      return [...days.entries()]
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([day, count]) => ({ day, count: String(count) }))
     }
     if (text.includes("pg_advisory_xact_lock")) return [{}]
     if (text.includes("select 1 from funnel_events where visit_id = $1 and sequence = $2")) {
@@ -166,7 +192,7 @@ function createInsightsDb() {
     }
     throw new Error(`Unexpected SQL: ${text}`)
   }
-  return { events, feedback, rateLimits, statements, transact: async (run) => run(sql) }
+  return { events, feedback, visits, rateLimits, statements, transact: async (run) => run(sql) }
 }
 
 function createInsightsHandler(db, admin = null) {
@@ -307,9 +333,36 @@ test("disabled telemetry performs no network requests", async () => {
     },
   })
   telemetry.trackToolEvent("tool_opened", "merge-pdf")
+  telemetry.recordSiteVisit()
   assert.equal(await telemetry.submitProductFeedback("works-well", null), false)
   await new Promise(setImmediate)
   assert.equal(calls, 0)
+})
+
+test("recording a site visit issues exactly one anonymous visit request", async () => {
+  const requests = []
+  const telemetry = loadModule("src/privacyTelemetry.ts", {
+    fetch: async (url, options) => {
+      const body = JSON.parse(options.body)
+      requests.push({ url, options, body })
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          visitToken: `v1.${body.visitId}.${new Date().toISOString().slice(0, 10).replace(/-/g, "")}.test-signature`,
+        }),
+      }
+    },
+  })
+  telemetry.recordSiteVisit()
+  telemetry.recordSiteVisit()
+  await new Promise(setImmediate)
+
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].url, "/api/db/insights")
+  assert.deepEqual(Object.keys(requests[0].body).sort(), ["action", "visitId"])
+  assert.equal(requests[0].body.action, "visit")
+  assert.equal(requests[0].options.headers["X-Visit-Token"], undefined)
 })
 
 test("funnel API enforces stage order, deduplicates, and caps daily events", async () => {
@@ -409,7 +462,44 @@ test("insights aggregates require an administrator and expose no raw event rows"
   assert.doesNotMatch(JSON.stringify(res.payload), /visitId|visit_id|filename|content|email|token/i)
 })
 
-test("visitor tokens are required, tamper-proof, and bound to the requesting client", async () => {
+test("visit tokens record one anonymous site visit per load, even before migration", async () => {
+  const db = createInsightsDb()
+  const handler = createInsightsHandler(db)
+  await issueVisitToken(handler)
+  await issueVisitToken(handler)
+  await issueVisitToken(handler, otherVisitId)
+  assert.deepEqual(
+    db.visits.map((visit) => visit.visit_id).sort(),
+    [visitId, otherVisitId].sort(),
+  )
+
+  const pending = createInsightsDb({ siteVisitsTable: false })
+  const pendingHandler = createInsightsHandler(pending)
+  const result = await post(pendingHandler, { action: "visit", visitId })
+  assert.equal(result.status, 200)
+  assert.match(result.payload.visitToken, /^v1\./)
+  assert.equal(pending.visits.length, 0)
+})
+
+test("admin insights expose a zero-filled 30-day visitor series", async () => {
+  const db = createInsightsDb()
+  db.visits.push({ visit_id: visitId, created_at: Date.now() })
+  db.visits.push({ visit_id: otherVisitId, created_at: Date.now() })
+  const handler = createInsightsHandler(db, { id: "admin", role: "admin" })
+  const res = createResponse()
+  await handler({ method: "GET" }, res)
+
+  assert.equal(res.statusCode, 200)
+  assert.equal(res.payload.visitsByDay.length, 30)
+  const today = new Date().toISOString().slice(0, 10)
+  assert.equal(res.payload.visitsByDay[29].day, today)
+  assert.equal(res.payload.visitsByDay[29].count, 2)
+  assert.equal(res.payload.totals.visits, 2)
+  assert.equal(res.payload.totals.avgVisitsPerDay, 0.1)
+  assert.doesNotMatch(JSON.stringify(res.payload.visitsByDay), /visit_id|visitId/i)
+})
+
+test("visit tokens are required, tamper-proof, and bound to the requesting client", async () => {
   const db = createInsightsDb()
   const handler = createInsightsHandler(db)
 
@@ -457,6 +547,7 @@ test("insight writes enforce retention without runtime schema changes", async ()
   assert.equal((await post(handler, funnel("tool_opened", 1), { "x-visit-token": token })).status, 200)
   assert.ok(db.statements.some((text) => /delete from funnel_events where created_at < now\(\) - interval '90 days'/i.test(text)))
   assert.ok(db.statements.some((text) => /delete from product_feedback where created_at < now\(\) - interval '90 days'/i.test(text)))
+  assert.ok(db.statements.some((text) => /delete from site_visits where created_at < now\(\) - interval '90 days'/i.test(text)))
   assert.ok(db.statements.every((text) => !/alter\s+table/i.test(text)))
 })
 
@@ -471,6 +562,16 @@ test("insights migration is default-deny and the API remains at twelve functions
 
   const apiFiles = fs.readdirSync("api", { recursive: true }).filter((file) => file.endsWith(".ts"))
   assert.equal(apiFiles.length, 12)
+})
+
+test("site visit migration is default-deny and backfills from funnel events", () => {
+  const migration = fs.readFileSync("supabase/migrations/0009_site_visits.sql", "utf8")
+  assert.match(migration, /create table if not exists site_visits/i)
+  assert.match(migration, /alter table site_visits enable row level security/i)
+  assert.match(migration, /revoke all on table site_visits from anon, authenticated/i)
+  assert.match(migration, /insert into site_visits \(visit_id, created_at\)\s*select visit_id, min\(created_at\)/i)
+  assert.doesNotMatch(migration, /create policy/i)
+  assert.doesNotMatch(migration, /ip_address|email|user_id|filename/i)
 })
 
 test("core journeys expose keyboard, progress, retry, and result semantics", () => {

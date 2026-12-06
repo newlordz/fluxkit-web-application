@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http"
 import { cors, json } from "../_lib/db.ts"
 import { currentUser, revokeSession } from "../_lib/auth.ts"
+import { serializeEntitlements } from "../_lib/entitlements.ts"
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   cors(req, res)
@@ -24,9 +25,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         name: user.name,
         provider: user.provider,
         role: user.role,
-        subscriptionTier: user.subscription_tier,
-        proStatus: user.pro_status,
-        unlockedTools: user.unlocked_tools,
+        ...serializeEntitlements(user),
         emailVerified: user.email_verified === true,
       },
     })
