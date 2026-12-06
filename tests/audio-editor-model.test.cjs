@@ -66,3 +66,73 @@ test("history caps at fifty snapshots", () => {
   for (let i = 0; i < 60; i++) h = m.applyHistory(h, { clips: [clip({ duration: i + 1 })] })
   assert.equal(h.past.length, m.HISTORY_LIMIT)
 })
+
+const near = (a, b) => Math.abs(a - b) < 0.001
+
+test("split keeps both halves and puts the right half in place", () => {
+  const state = { clips: [clip({ duration: 4 })] }
+  const next = m.splitAt(state, "c1", 1.5, "c1-b")
+  assert.equal(next.clips.length, 2)
+  assert.equal(near(next.clips[0].duration, 1.5), true)
+  assert.equal(near(next.clips[1].inPoint, 1.5), true)
+  assert.equal(near(next.clips[1].duration, 2.5), true)
+  assert.equal(m.projectDuration(next), 4)
+})
+
+test("deleting the middle of a main clip closes the gap", () => {
+  const state = { clips: [clip({ duration: 6 }), clip({ id: "c2", duration: 2 })] }
+  const next = m.deleteRange(state, "c1", 1, 3, "c1-b")
+  assert.equal(near(m.projectDuration(next), 6), true)
+  const placed = m.timelineClips(next).filter((c) => c.track === "main")
+  assert.deepEqual(Array.from(placed.map((c) => Math.round(c.start * 100) / 100)), [0, 1, 4])
+})
+
+test("deleting the middle of an overlay keeps later audio in place", () => {
+  const state = { clips: [clip({ id: "o1", track: "overlay", start: 2, duration: 6 })] }
+  const next = m.deleteRange(state, "o1", 1, 3, "o1-b")
+  const right = next.clips.find((c) => c.id === "o1-b")
+  assert.equal(near(right.start, 5), true)
+  assert.equal(near(right.duration, 3), true)
+  assert.equal(m.projectDuration(next), 8)
+})
+
+test("move to overlay rejects an overlap and accepts a free slot", () => {
+  const state = {
+    clips: [clip({ duration: 2 }), clip({ id: "o1", track: "overlay", start: 0, duration: 2 })],
+  }
+  assert.equal(m.moveClip(state, "c1", "overlay", 1).clips.find((c) => c.id === "c1").track, "main")
+  const moved = m.moveClip(state, "c1", "overlay", 3)
+  assert.equal(moved.clips.find((c) => c.id === "c1").track, "overlay")
+  assert.equal(moved.clips.find((c) => c.id === "c1").start, 3)
+})
+
+test("move to main inserts at an index and re-packs the lane", () => {
+  const state = {
+    clips: [clip({ duration: 1 }), clip({ id: "c2", duration: 2 }), clip({ id: "o1", track: "overlay", start: 4, duration: 2 })],
+  }
+  const next = m.moveClip(state, "o1", "main", 0, 1)
+  const placed = m.timelineClips(next).filter((c) => c.track === "main")
+  assert.deepEqual(Array.from(placed.map((c) => c.id)), ["c1", "o1", "c2"])
+  assert.deepEqual(Array.from(placed.map((c) => c.start)), [0, 1, 3])
+})
+
+test("trim clamps to the source and keeps at least a quarter second", () => {
+  const state = { clips: [clip({ duration: 2, sourceDuration: 3, inPoint: 0 })] }
+  const grown = m.trimClip(state, "c1", "end", 10)
+  assert.equal(grown.clips[0].duration, 3)
+  const shrunk = m.trimClip(state, "c1", "end", -10)
+  assert.equal(shrunk.clips[0].duration, m.MIN_CLIP_SECONDS)
+  const head = m.trimClip(state, "c1", "start", 5)
+  assert.equal(near(head.clips[0].inPoint, 1.75), true)
+  assert.equal(head.clips[0].duration, m.MIN_CLIP_SECONDS)
+})
+
+test("gain and fades clamp without exceeding the clip", () => {
+  const state = { clips: [clip({ duration: 1 })] }
+  assert.equal(m.setGain(state, "c1", 9).clips[0].gain, 2)
+  assert.equal(m.setGain(state, "c1", -3).clips[0].gain, 0)
+  const fades = m.setFade(state, "c1", "in", 0.9)
+  assert.equal(fades.clips[0].fadeIn, 0.9)
+  const over = m.setFade(fades, "c1", "out", 0.9)
+  assert.equal(near(over.clips[0].fadeOut, 0.1), true)
+})

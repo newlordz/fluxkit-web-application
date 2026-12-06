@@ -102,4 +102,148 @@ export function redoHistory(history: History): History {
   return { past: [...history.past, history.present].slice(-HISTORY_LIMIT), present, future }
 }
 
+function replaceClip(state: ProjectState, id: string, next: Clip): ProjectState {
+  return { clips: state.clips.map((clip) => (clip.id === id ? next : clip)) }
+}
+
+export function splitAt(state: ProjectState, clipId: string, at: number, rightId: string): ProjectState {
+  const clip = state.clips.find((item) => item.id === clipId)
+  if (!clip) return state
+  const offset = clamp(at, 0, clip.duration)
+  if (offset <= MIN_CLIP_SECONDS || clip.duration - offset <= MIN_CLIP_SECONDS) return state
+  const left: Clip = {
+    ...clip,
+    duration: offset,
+    fadeIn: Math.min(clip.fadeIn, offset),
+    fadeOut: 0,
+  }
+  const right: Clip = {
+    ...clip,
+    id: rightId,
+    start: clip.track === "overlay" ? clip.start + offset : clip.start,
+    inPoint: clip.inPoint + offset,
+    duration: clip.duration - offset,
+    fadeIn: 0,
+    fadeOut: Math.min(clip.fadeOut, clip.duration - offset),
+  }
+  return { clips: state.clips.flatMap((item) => (item.id === clipId ? [left, right] : [item])) }
+}
+
+export function deleteClip(state: ProjectState, clipId: string): ProjectState {
+  return { clips: state.clips.filter((clip) => clip.id !== clipId) }
+}
+
+export function deleteRange(
+  state: ProjectState,
+  clipId: string,
+  from: number,
+  to: number,
+  rightId: string,
+): ProjectState {
+  const clip = state.clips.find((item) => item.id === clipId)
+  if (!clip) return state
+  const start = clamp(from, 0, clip.duration)
+  const end = clamp(to, 0, clip.duration)
+  if (end - start < MIN_CLIP_SECONDS) return state
+  if (start <= 0.000001 && end >= clip.duration - 0.000001) return deleteClip(state, clipId)
+  if (start <= 0.000001) {
+    const duration = clip.duration - end
+    return replaceClip(state, clipId, {
+      ...clip,
+      inPoint: clip.inPoint + end,
+      duration,
+      fadeIn: Math.min(clip.fadeIn, duration),
+      fadeOut: Math.min(clip.fadeOut, duration),
+    })
+  }
+  if (end >= clip.duration - 0.000001) {
+    return replaceClip(state, clipId, {
+      ...clip,
+      duration: start,
+      fadeOut: Math.min(clip.fadeOut, start),
+    })
+  }
+  const left: Clip = { ...clip, duration: start, fadeIn: Math.min(clip.fadeIn, start), fadeOut: 0 }
+  const rightDuration = clip.duration - end
+  const right: Clip = {
+    ...clip,
+    id: rightId,
+    start: clip.track === "overlay" ? clip.start + end : clip.start,
+    inPoint: clip.inPoint + end,
+    duration: rightDuration,
+    fadeIn: 0,
+    fadeOut: Math.min(clip.fadeOut, rightDuration),
+  }
+  return { clips: state.clips.flatMap((item) => (item.id === clipId ? [left, right] : [item])) }
+}
+
+export function moveClip(
+  state: ProjectState,
+  clipId: string,
+  track: TrackId,
+  start: number,
+  index?: number,
+): ProjectState {
+  const clip = state.clips.find((item) => item.id === clipId)
+  if (!clip) return state
+  if (track === "overlay") {
+    const nextStart = Math.max(0, start)
+    const end = nextStart + clip.duration
+    const overlaps = overlayClips(state).some(
+      (other) => other.id !== clipId && nextStart < other.start + other.duration && other.start < end,
+    )
+    if (overlaps) return state
+    return replaceClip(state, clipId, { ...clip, track: "overlay", start: nextStart })
+  }
+  const rest = state.clips.filter((item) => item.id !== clipId)
+  const main = rest.filter((item) => item.track === "main")
+  const overlay = rest.filter((item) => item.track === "overlay")
+  const insertAt = Math.min(Math.max(0, index ?? main.length), main.length)
+  main.splice(insertAt, 0, { ...clip, track: "main", start: 0 })
+  return { clips: [...main, ...overlay] }
+}
+
+export function trimClip(state: ProjectState, clipId: string, edge: "start" | "end", delta: number): ProjectState {
+  const clip = state.clips.find((item) => item.id === clipId)
+  if (!clip) return state
+  if (edge === "start") {
+    const lower = -Math.min(clip.inPoint, clip.track === "overlay" ? clip.start : Number.POSITIVE_INFINITY)
+    const change = clamp(delta, lower, clip.duration - MIN_CLIP_SECONDS)
+    if (Math.abs(change) < 0.000001) return state
+    return replaceClip(state, clipId, {
+      ...clip,
+      inPoint: clip.inPoint + change,
+      duration: clip.duration - change,
+      start: clip.track === "overlay" ? clip.start + change : clip.start,
+      fadeIn: Math.min(clip.fadeIn, clip.duration - change),
+      fadeOut: Math.min(clip.fadeOut, clip.duration - change),
+    })
+  }
+  const change = clamp(delta, MIN_CLIP_SECONDS - clip.duration, clip.sourceDuration - clip.inPoint - clip.duration)
+  const duration = clip.duration + change
+  return replaceClip(state, clipId, {
+    ...clip,
+    duration,
+    fadeOut: Math.min(clip.fadeOut, duration),
+    fadeIn: Math.min(clip.fadeIn, duration),
+  })
+}
+
+export function setGain(state: ProjectState, clipId: string, gain: number): ProjectState {
+  const clip = state.clips.find((item) => item.id === clipId)
+  if (!clip) return state
+  return replaceClip(state, clipId, { ...clip, gain: clamp(gain, 0, 2) })
+}
+
+export function setFade(state: ProjectState, clipId: string, edge: "in" | "out", seconds: number): ProjectState {
+  const clip = state.clips.find((item) => item.id === clipId)
+  if (!clip) return state
+  if (edge === "in") {
+    const fadeIn = clamp(seconds, 0, Math.min(clip.duration, 2, clip.duration - clip.fadeOut))
+    return replaceClip(state, clipId, { ...clip, fadeIn })
+  }
+  const fadeOut = clamp(seconds, 0, Math.min(clip.duration, 2, clip.duration - clip.fadeIn))
+  return replaceClip(state, clipId, { ...clip, fadeOut })
+}
+
 export const clampValue = clamp
