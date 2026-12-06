@@ -18,7 +18,7 @@ export default function ProjectLibrary({
 }) {
   return (
     <div className="ae-library" role="dialog" aria-label="Your audio projects">
-      <header>
+      <header className="ae-library-head">
         <h3>Your projects</h3>
         <button type="button" className="ae-ghost" onClick={onClose}>
           Close
