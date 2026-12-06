@@ -43,6 +43,12 @@ export default defineConfig(({ mode }) => {
           "true") !== "false",
       ),
     },
+    optimizeDeps: {
+      // Loaded lazily by the MP3 export. Pre-bundling it keeps the dev server from
+      // re-optimizing mid-session, which otherwise strands the running page on a
+      // stale 504 "Outdated Optimize Dep" and breaks MP3 export until a restart.
+      include: ["@breezystack/lamejs"],
+    },
     build: {
       sourcemap: emitSourcemaps ? true : false,
       minify: !emitSourcemaps,
