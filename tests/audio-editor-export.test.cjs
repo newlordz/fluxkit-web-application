@@ -88,3 +88,18 @@ test("schedule from a playhead skips finished clips and trims the active one", (
   assert.equal(first.duration, 1)
   assert.equal(schedule.entries.some((e) => e.clipId === "c2"), true)
 })
+
+const { computePeaks } = load("src/audioEditor/waveform.ts")
+
+test("peaks describe the loudest sample in each bin", () => {
+  const buffer = {
+    duration: 1,
+    numberOfChannels: 1,
+    length: 4,
+    getChannelData: () => new Float32Array([0.1, -0.8, 0.2, 0.4]),
+  }
+  const peaks = Array.from(computePeaks(buffer, 2))
+  assert.equal(peaks.length, 2)
+  assert.ok(Math.abs(peaks[0] - 0.8) < 1e-6)
+  assert.ok(Math.abs(peaks[1] - 0.4) < 1e-6)
+})
