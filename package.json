@@ -17,10 +17,10 @@
     "test": "node --require ./tests/sync-lazy.cjs --test tests/*.test.cjs"
   },
   "dependencies": {
+    "@breezystack/lamejs": "^1.2.7",
     "@supabase/supabase-js": "^2.119.2",
     "jsqr": "^1.4.0",
     "jszip": "^3.10.2",
-    "lamejs": "^1.2.1",
     "lucide-react": "^1.71.0",
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "6.5.438",

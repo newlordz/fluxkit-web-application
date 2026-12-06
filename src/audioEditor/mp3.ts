@@ -23,8 +23,8 @@ export async function encodeMp3(
   kbps: 128 | 192,
   onProgress?: (ratio: number) => void,
 ): Promise<Uint8Array> {
-  const lame = await import("lamejs")
-  const encoder = new lame.Mp3Encoder(2, sampleRate, kbps)
+  const { Mp3Encoder } = await import("@breezystack/lamejs")
+  const encoder = new Mp3Encoder(2, sampleRate, kbps)
   const chunks = pcmChunks(left, right)
   const parts: Uint8Array[] = []
   for (let index = 0; index < chunks.length; index++) {

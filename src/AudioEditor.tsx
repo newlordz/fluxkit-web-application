@@ -1120,7 +1120,9 @@ export default function AudioEditor({
           projects={summaries}
           onOpen={(id) => void openProject(id)}
           onNew={() => {
-            setProjectId(newId())
+            const id = newId()
+            setProjectId(id)
+            localStorage.setItem(LAST_KEY, id)
             setProjectName("")
             setHistory(newHistory({ clips: [] }))
             setSources(new Map())
