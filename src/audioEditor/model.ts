@@ -106,6 +106,14 @@ function replaceClip(state: ProjectState, id: string, next: Clip): ProjectState 
   return { clips: state.clips.map((clip) => (clip.id === id ? next : clip)) }
 }
 
+function overlapsSiblingOverlay(state: ProjectState, clip: Clip): boolean {
+  if (clip.track !== "overlay") return false
+  const end = clip.start + clip.duration
+  return overlayClips(state).some(
+    (other) => other.id !== clip.id && clip.start < other.start + other.duration && other.start < end,
+  )
+}
+
 export function splitAt(state: ProjectState, clipId: string, at: number, rightId: string): ProjectState {
   const clip = state.clips.find((item) => item.id === clipId)
   if (!clip) return state
@@ -150,6 +158,7 @@ export function deleteRange(
     const duration = clip.duration - end
     return replaceClip(state, clipId, {
       ...clip,
+      start: clip.track === "overlay" ? clip.start + end : clip.start,
       inPoint: clip.inPoint + end,
       duration,
       fadeIn: Math.min(clip.fadeIn, duration),
@@ -210,23 +219,27 @@ export function trimClip(state: ProjectState, clipId: string, edge: "start" | "e
     const lower = -Math.min(clip.inPoint, clip.track === "overlay" ? clip.start : Number.POSITIVE_INFINITY)
     const change = clamp(delta, lower, clip.duration - MIN_CLIP_SECONDS)
     if (Math.abs(change) < 0.000001) return state
-    return replaceClip(state, clipId, {
+    const next: Clip = {
       ...clip,
       inPoint: clip.inPoint + change,
       duration: clip.duration - change,
       start: clip.track === "overlay" ? clip.start + change : clip.start,
       fadeIn: Math.min(clip.fadeIn, clip.duration - change),
       fadeOut: Math.min(clip.fadeOut, clip.duration - change),
-    })
+    }
+    if (overlapsSiblingOverlay(state, next)) return state
+    return replaceClip(state, clipId, next)
   }
   const change = clamp(delta, MIN_CLIP_SECONDS - clip.duration, clip.sourceDuration - clip.inPoint - clip.duration)
   const duration = clip.duration + change
-  return replaceClip(state, clipId, {
+  const next: Clip = {
     ...clip,
     duration,
     fadeOut: Math.min(clip.fadeOut, duration),
     fadeIn: Math.min(clip.fadeIn, duration),
-  })
+  }
+  if (overlapsSiblingOverlay(state, next)) return state
+  return replaceClip(state, clipId, next)
 }
 
 export function setGain(state: ProjectState, clipId: string, gain: number): ProjectState {

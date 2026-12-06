@@ -127,6 +127,29 @@ test("trim clamps to the source and keeps at least a quarter second", () => {
   assert.equal(head.clips[0].duration, m.MIN_CLIP_SECONDS)
 })
 
+test("deleting the head of an overlay moves the kept audio to its original slot", () => {
+  const state = { clips: [clip({ id: "o1", track: "overlay", start: 2, duration: 6, inPoint: 0 })] }
+  const next = m.deleteRange(state, "o1", 0, 3, "r1")
+  assert.equal(near(next.clips[0].start, 5), true)
+  assert.equal(near(next.clips[0].duration, 3), true)
+  assert.equal(near(next.clips[0].inPoint, 3), true)
+})
+
+test("trim on an overlay refuses to grow onto a neighbour", () => {
+  const state = {
+    clips: [
+      clip({ id: "o1", track: "overlay", start: 0, duration: 2 }),
+      clip({ id: "o2", track: "overlay", start: 3, duration: 2, inPoint: 2 }),
+    ],
+  }
+  const grownEnd = m.trimClip(state, "o1", "end", 3)
+  assert.equal(grownEnd, state)
+  const grownHead = m.trimClip(state, "o2", "start", -3)
+  assert.equal(grownHead, state)
+  const shrunk = m.trimClip(state, "o1", "end", -1)
+  assert.equal(near(shrunk.clips[0].duration, 1), true)
+})
+
 test("gain and fades clamp without exceeding the clip", () => {
   const state = { clips: [clip({ duration: 1 })] }
   assert.equal(m.setGain(state, "c1", 9).clips[0].gain, 2)
