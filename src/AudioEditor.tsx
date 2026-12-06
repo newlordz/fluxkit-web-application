@@ -256,12 +256,16 @@ export default function AudioEditor({
     const store = storeRef.current
     if (!store || readOnly) return
     const fresh = newId()
+    // The editor adopts the copy's name, or the draft autosave that follows would write the
+    // old name back over it and leave two identically named projects in the library.
+    const name = `${projectName || defaultName()} copy`
     setProjectId(fresh)
+    setProjectName(name)
     setRevision(0)
     createdAtRef.current = Date.now()
-    latestRef.current = { ...latestRef.current, projectId: fresh, revision: 0 }
+    latestRef.current = { ...latestRef.current, projectId: fresh, projectName: name, revision: 0 }
     const result = await store.saveProject(
-      { ...record("saved"), id: fresh, name: `${projectName || defaultName()} copy`, revision: 0 },
+      { ...record("saved"), id: fresh, name, revision: 0 },
       sourceBlobs(),
       0,
     )
@@ -272,7 +276,7 @@ export default function AudioEditor({
       noteSaved("Saved as a copy")
       setSummaries(await store.list())
     } else {
-      setSaveStatus("error")
+      setSaveStatus(result.reason === "quota" ? "error" : "memory")
       setSaveNote("Couldn't save a copy. Export your mix before closing the tab.")
     }
   }
@@ -718,6 +722,11 @@ export default function AudioEditor({
       stoppedRef.current = false
       setReadOnly(false)
       setSaveNote("Allow pop-ups for this site, then try again.")
+      // The autosave effect will not re-run because its deps did not change, so restore the
+      // debounce that this function cleared or autosave stays dead until the next edit.
+      autosaveTimer.current = window.setTimeout(() => {
+        void writeDraft()
+      }, 1500)
       return
     }
     setSaveNote("Editing continues in the other tab.")
