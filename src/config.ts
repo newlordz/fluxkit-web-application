@@ -719,6 +719,18 @@ export const tools: Tool[] = [
     "audio",
     "AUDIO",
   ),
+  tool(
+    "audio-editor",
+    "Audio Editor",
+    "Cut, merge, layer and fade recordings on a two-lane timeline, then export MP3 or WAV.",
+    "Audio tools",
+    Scissors,
+    true,
+    false,
+    "amber",
+    "audio",
+    "STUDIO",
+  ),
 
   // --- Productivity, AI & Workspace Utilities ---
   tool(

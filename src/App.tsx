@@ -144,6 +144,9 @@ import { isEverydayTool } from "./everydayToolIds"
 const ToolPage = lazy(() => import("./ToolPage"))
 const EverydayToolPage = lazy(() => import("./EverydayTools"))
 const AudioToText = lazy(() => import("./AudioToText"))
+// Explicit .tsx: "src/AudioEditor" is ambiguous with the "src/audioEditor" folder on
+// case-insensitive filesystems (Windows/macOS), where path resolution can pick the directory.
+const AudioEditor = lazy(() => import("./AudioEditor.tsx"))
 const AdminPanel = lazy(() => import("./AdminPanel"))
 const ProActivationModal = lazy(() => import("./ProActivationModal"))
 const ImageShowcaseViewer = lazy(() => import("./ImageShowcaseViewer"))
@@ -3382,6 +3385,23 @@ export default function App() {
                     const previousPage = Array.from(pageScrollPositions.current.keys()).at(-1)
                     navigate(previousPage && previousPage !== pageRoute ? previousPage : "overview")
                   }}
+                />
+              )}
+            </Suspense>
+          ) : page === "audio-editor" ? (
+            <Suspense fallback={<RouteLoading />}>
+              {!canUseToolNow("audio-editor", currentUser) ? (
+                <ProActivationModal
+                  tool={tools.find((t) => t.id === "audio-editor")!}
+                  currentUser={currentUser}
+                  onActivated={(upgraded) => setCurrentUser(upgraded)}
+                  onNavigate={navigate}
+                />
+              ) : (
+                <AudioEditor
+                  key={`${page}-${stagingToken}`}
+                  initialFile={stagedFiles[0]}
+                  currentUser={currentUser}
                 />
               )}
             </Suspense>
