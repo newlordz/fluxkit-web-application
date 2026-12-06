@@ -27,11 +27,15 @@ export async function encodeMp3(
   const encoder = new lame.Mp3Encoder(2, sampleRate, kbps)
   const chunks = pcmChunks(left, right)
   const parts: Uint8Array[] = []
-  chunks.forEach((chunk, index) => {
+  for (let index = 0; index < chunks.length; index++) {
+    const chunk = chunks[index]
     const encoded = encoder.encodeBuffer(chunk.left, chunk.right)
     if (encoded.length > 0) parts.push(new Uint8Array(encoded))
-    if (index % 8 === 0) onProgress?.(index / chunks.length)
-  })
+    onProgress?.(Math.min(0.99, (index + 1) / chunks.length))
+    if ((index + 1) % 8 === 0 || index === chunks.length - 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    }
+  }
   const tail = encoder.flush()
   if (tail.length > 0) parts.push(new Uint8Array(tail))
   const total = parts.reduce((sum, part) => sum + part.length, 0)
