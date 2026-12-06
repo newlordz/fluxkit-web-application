@@ -58,6 +58,7 @@ export default function AudioEditor({
   const storeRef = useRef<ProjectStore | null>(null)
   const contextRef = useRef<AudioContext | null>(null)
   const pickerRef = useRef<HTMLInputElement | null>(null)
+  const decodedRef = useRef(0)
 
   const duration = projectDuration(state)
   const clips = useMemo(() => timelineClips(state), [state])
@@ -71,13 +72,7 @@ export default function AudioEditor({
     })
   }
 
-  const decodedSeconds = Array.from(sources.values()).reduce(
-    (sum, source) => sum + source.duration,
-    0,
-  )
-
   async function addFiles(files: File[]) {
-    let decoded = decodedSeconds
     for (const file of files) {
       if (file.size > MAX_FILE) {
         setNotice(`${file.name} is over the 200 MB limit.`)
@@ -85,11 +80,11 @@ export default function AudioEditor({
       }
       try {
         const buffer = await getContext().decodeAudioData(await file.arrayBuffer())
-        if (decoded + buffer.duration > MAX_DECODED_SECONDS) {
+        if (decodedRef.current + buffer.duration > MAX_DECODED_SECONDS) {
           setNotice("That would pass the 10-minute limit. Try a shorter file or remove a clip first.")
           continue
         }
-        decoded += buffer.duration
+        decodedRef.current += buffer.duration
         const sourceId = newId()
         const source: LoadedSource = {
           id: sourceId,
@@ -166,6 +161,10 @@ export default function AudioEditor({
       }
     }
     setSources(restored)
+    decodedRef.current = Array.from(restored.values()).reduce(
+      (sum, source) => sum + source.duration,
+      0,
+    )
     setProjectId(stored.id)
     setProjectName(stored.name)
     setHistory(newHistory({ clips: stored.state.clips }))
@@ -298,6 +297,7 @@ export default function AudioEditor({
             setProjectName("")
             setHistory(newHistory({ clips: [] }))
             setSources(new Map())
+            decodedRef.current = 0
             setLibraryOpen(false)
           }}
           onDelete={(id) => {
