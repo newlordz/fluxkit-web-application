@@ -150,6 +150,20 @@ test("trim on an overlay refuses to grow onto a neighbour", () => {
   assert.equal(near(shrunk.clips[0].duration, 1), true)
 })
 
+test("main insertion index counts clips before the drop point", () => {
+  const state = { clips: [clip({ id: "a", duration: 2 }), clip({ id: "b", duration: 2 })] }
+  assert.equal(m.mainInsertionIndex(state, "b", 0.5), 0)
+  assert.equal(m.mainInsertionIndex(state, "b", 2.5), 1)
+})
+
+test("main insertion index can land between later clips", () => {
+  const state = {
+    clips: [clip({ id: "a", duration: 2 }), clip({ id: "b", duration: 2 }), clip({ id: "c", duration: 2 })],
+  }
+  assert.equal(m.mainInsertionIndex(state, "b", 4.5), 1)
+  assert.equal(m.mainInsertionIndex(state, "b", 5.5), 2)
+})
+
 test("gain and fades clamp without exceeding the clip", () => {
   const state = { clips: [clip({ duration: 1 })] }
   assert.equal(m.setGain(state, "c1", 9).clips[0].gain, 2)

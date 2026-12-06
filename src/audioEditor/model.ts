@@ -39,6 +39,16 @@ export function mainClips(state: ProjectState): Clip[] {
   return state.clips.filter((clip) => clip.track === "main")
 }
 
+export function mainInsertionIndex(state: ProjectState, clipId: string, at: number): number {
+  let cursor = 0
+  let index = 0
+  for (const clip of mainClips(state)) {
+    if (clip.id !== clipId && at >= cursor + clip.duration / 2) index += 1
+    cursor += clip.duration
+  }
+  return index
+}
+
 export function overlayClips(state: ProjectState): Clip[] {
   return state.clips
     .filter((clip) => clip.track === "overlay")

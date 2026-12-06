@@ -1,16 +1,30 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
-import { FolderOpen, Plus, Redo2, Trash2, Undo2 } from "lucide-react"
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from "react"
+import { Copy, FolderOpen, Plus, Redo2, Scissors, Trash2, Undo2 } from "lucide-react"
 import {
   addClip,
   applyHistory,
   deleteClip,
+  mainInsertionIndex,
+  moveClip,
   newHistory,
   projectDuration,
   redoHistory,
+  setFade,
+  setGain,
+  splitAt,
   timelineClips,
+  trimClip,
   undoHistory,
   type Clip,
   type ProjectState,
+  type TrackId,
 } from "./audioEditor/model.ts"
 import { createProjectStore, type ProjectSummary, type ProjectStore } from "./audioEditor/storage.ts"
 import { computePeaks, drawWaveform } from "./audioEditor/waveform.ts"
@@ -18,8 +32,16 @@ import ProjectLibrary from "./audioEditor/ProjectLibrary.tsx"
 
 const MAX_FILE = 200 * 1024 * 1024
 const MAX_DECODED_SECONDS = 10 * 60
+const PX_PER_SECOND = 40
 const HANDOFF_KEY = "masterfilepro-audio-handoff"
 const LAST_KEY = "masterfilepro-audio-last"
+
+type DragState = { id: string; startX: number; startY: number; origin: number; track: TrackId }
+type TrimState = { id: string; edge: "start" | "end"; startX: number; delta: number }
+
+const trackAtPoint = (clientX: number, clientY: number): TrackId | undefined =>
+  (document.elementFromPoint(clientX, clientY)?.closest("[data-track]") as HTMLElement | null)?.dataset
+    .track as TrackId | undefined
 
 const newId = () =>
   typeof crypto !== "undefined" && "randomUUID" in crypto
@@ -71,6 +93,93 @@ export default function AudioEditor({
       return next === current.present ? current : applyHistory(current, next)
     })
   }
+
+  const dragRef = useRef<DragState | null>(null)
+  const trimRef = useRef<TrimState | null>(null)
+  const [dragPreview, setDragPreview] = useState<{ id: string; track: TrackId; start: number } | null>(null)
+  const [trimPreview, setTrimPreview] = useState<TrimState | null>(null)
+
+  const startDrag = (event: ReactPointerEvent<HTMLElement>, clip: { id: string; track: TrackId; start: number }) => {
+    if (event.button !== 0) return
+    dragRef.current = { id: clip.id, startX: event.clientX, startY: event.clientY, origin: clip.start, track: clip.track }
+    event.currentTarget.setPointerCapture(event.pointerId)
+  }
+
+  const moveDrag = (event: ReactPointerEvent<HTMLElement>) => {
+    const drag = dragRef.current
+    if (!drag) return
+    const track = trackAtPoint(event.clientX, event.clientY) ?? drag.track
+    const delta = (event.clientX - drag.startX) / (PX_PER_SECOND * zoom)
+    const start = track === "overlay" ? Math.max(0, drag.origin + delta) : 0
+    setDragPreview({ id: drag.id, track, start })
+  }
+
+  const endDrag = (event: ReactPointerEvent<HTMLElement>) => {
+    const drag = dragRef.current
+    if (!drag) return
+    dragRef.current = null
+    setDragPreview(null)
+    // A tap selects; it must not snapshot an unchanged project.
+    if (Math.abs(event.clientX - drag.startX) < 3 && Math.abs(event.clientY - drag.startY) < 3) return
+    const target = trackAtPoint(event.clientX, event.clientY)
+    if (!target) return
+    const delta = (event.clientX - drag.startX) / (PX_PER_SECOND * zoom)
+    const clip = state.clips.find((item) => item.id === drag.id)
+    if (!clip) return
+    if (target === "overlay") {
+      const start = Math.max(0, (drag.track === "overlay" ? clip.start : drag.origin) + delta)
+      if (clip.track === "overlay" && Math.abs(start - clip.start) < 0.001) return
+      commit((current) => moveClip(current, drag.id, "overlay", start))
+      return
+    }
+    const dropAt = Math.max(0, drag.origin + delta)
+    const index = mainInsertionIndex(state, drag.id, dropAt)
+    const currentIndex = state.clips
+      .filter((item) => item.track === "main")
+      .findIndex((item) => item.id === drag.id)
+    if (clip.track === "main" && index === currentIndex) return
+    commit((current) => moveClip(current, drag.id, "main", 0, index))
+  }
+
+  const startTrim = (event: ReactPointerEvent<HTMLElement>, clip: { id: string }, edge: "start" | "end") => {
+    if (event.button !== 0) return
+    event.stopPropagation()
+    trimRef.current = { id: clip.id, edge, startX: event.clientX, delta: 0 }
+    event.currentTarget.setPointerCapture(event.pointerId)
+  }
+
+  const moveTrim = (event: ReactPointerEvent<HTMLElement>) => {
+    const trim = trimRef.current
+    if (!trim) return
+    const delta = (event.clientX - trim.startX) / (PX_PER_SECOND * zoom)
+    setTrimPreview({ ...trim, delta })
+  }
+
+  const endTrim = () => {
+    const trim = trimRef.current
+    trimRef.current = null
+    setTrimPreview(null)
+    if (!trim || Math.abs(trim.delta) < 0.01) return
+    commit((current) => trimClip(current, trim.id, trim.edge, trim.delta))
+  }
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const mod = event.ctrlKey || event.metaKey
+      if (mod && event.key.toLowerCase() === "z") {
+        event.preventDefault()
+        setHistory(event.shiftKey ? redoHistory : undoHistory)
+        return
+      }
+      if ((event.key === "Delete" || event.key === "Backspace") && selectedId) {
+        event.preventDefault()
+        commit((current) => deleteClip(current, selectedId))
+        setSelectedId(null)
+      }
+    }
+    window.addEventListener("keydown", onKey)
+    return () => window.removeEventListener("keydown", onKey)
+  }, [selectedId, commit])
 
   async function addFiles(files: File[]) {
     for (const file of files) {
@@ -247,6 +356,62 @@ export default function AudioEditor({
           >
             <Trash2 size={16} /> Delete
           </button>
+          <button
+            type="button"
+            className="ae-ghost"
+            onClick={() => commit((current) => splitAt(current, selected.id, playhead - selected.start, newId()))}
+          >
+            <Scissors size={16} /> Split
+          </button>
+          <button
+            type="button"
+            className="ae-ghost"
+            onClick={() =>
+              commit((current) =>
+                addClip(current, {
+                  ...selected,
+                  id: newId(),
+                  name: `${selected.name} copy`,
+                  start: selected.track === "overlay" ? selected.start + selected.duration : 0,
+                }),
+              )
+            }
+          >
+            <Copy size={16} /> Duplicate
+          </button>
+          <label className="ae-slider">
+            <span>Volume</span>
+            <input
+              type="range"
+              min={0}
+              max={2}
+              step={0.05}
+              value={selected.gain}
+              onChange={(event) => commit((current) => setGain(current, selected.id, Number(event.target.value)))}
+            />
+          </label>
+          <label className="ae-slider">
+            <span>Fade in</span>
+            <input
+              type="range"
+              min={0}
+              max={2}
+              step={0.05}
+              value={selected.fadeIn}
+              onChange={(event) => commit((current) => setFade(current, selected.id, "in", Number(event.target.value)))}
+            />
+          </label>
+          <label className="ae-slider">
+            <span>Fade out</span>
+            <input
+              type="range"
+              min={0}
+              max={2}
+              step={0.05}
+              value={selected.fadeOut}
+              onChange={(event) => commit((current) => setFade(current, selected.id, "out", Number(event.target.value)))}
+            />
+          </label>
         </div>
       )}
 
@@ -256,26 +421,69 @@ export default function AudioEditor({
             <span className="ae-lane-label">{track === "main" ? "Main" : "Overlay"}</span>
             <div
               className="ae-lane-track"
-              style={{ width: `${Math.max(100, (duration + 2) * 40 * zoom)}px` }}
+              data-track={track}
+              style={{ width: `${Math.max(100, (duration + 2) * PX_PER_SECOND * zoom)}px` }}
+              onPointerMove={moveDrag}
+              onPointerUp={endDrag}
             >
               {clips
-                .filter((clip) => clip.track === track)
-                .map((clip) => (
-                  <button
-                    type="button"
-                    key={clip.id}
-                    className={`ae-clip${selectedId === clip.id ? " is-selected" : ""}`}
-                    style={{
-                      left: `${clip.start * 40 * zoom}px`,
-                      width: `${Math.max(24, clip.duration * 40 * zoom)}px`,
-                    }}
-                    onClick={() => setSelectedId(clip.id)}
-                  >
-                    <span className="ae-clip-name">{clip.name}</span>
-                    <ClipWave source={sources.get(clip.sourceId)} />
-                  </button>
-                ))}
-              <div className="ae-playhead" style={{ left: `${playhead * 40 * zoom}px` }} />
+                .filter((clip) => (dragPreview?.id === clip.id ? dragPreview.track : clip.track) === track)
+                .map((clip) => {
+                  const preview = dragPreview?.id === clip.id ? dragPreview : null
+                  const trim = trimPreview?.id === clip.id ? trimPreview : null
+                  const shownStart = preview ? preview.start : clip.start
+                  const pixels = PX_PER_SECOND * zoom
+                  let left = shownStart * pixels
+                  let width = Math.max(24, clip.duration * pixels)
+                  if (trim) {
+                    if (trim.edge === "start") {
+                      left += trim.delta * pixels
+                      width = Math.max(24, width - trim.delta * pixels)
+                    } else {
+                      width = Math.max(24, width + trim.delta * pixels)
+                    }
+                  }
+                  return (
+                    <button
+                      type="button"
+                      key={clip.id}
+                      className={`ae-clip${selectedId === clip.id ? " is-selected" : ""}`}
+                      style={{ left: `${left}px`, width: `${width}px` }}
+                      onClick={() => setSelectedId(clip.id)}
+                      onPointerDown={(event) => startDrag(event, clip)}
+                      onPointerMove={moveDrag}
+                      onPointerUp={endDrag}
+                    >
+                      <span className="ae-clip-name">{clip.name}</span>
+                      <ClipWave source={sources.get(clip.sourceId)} />
+                      <span
+                        className="ae-trim ae-trim-start"
+                        role="slider"
+                        aria-label={`Trim start of ${clip.name}`}
+                        aria-valuemin={0}
+                        aria-valuemax={Math.round(clip.duration * 100) / 100}
+                        aria-valuenow={Math.round(clip.inPoint * 100) / 100}
+                        tabIndex={0}
+                        onPointerDown={(event) => startTrim(event, clip, "start")}
+                        onPointerMove={moveTrim}
+                        onPointerUp={endTrim}
+                      />
+                      <span
+                        className="ae-trim ae-trim-end"
+                        role="slider"
+                        aria-label={`Trim end of ${clip.name}`}
+                        aria-valuemin={0}
+                        aria-valuemax={Math.round(clip.duration * 100) / 100}
+                        aria-valuenow={Math.round(clip.duration * 100) / 100}
+                        tabIndex={0}
+                        onPointerDown={(event) => startTrim(event, clip, "end")}
+                        onPointerMove={moveTrim}
+                        onPointerUp={endTrim}
+                      />
+                    </button>
+                  )
+                })}
+              <div className="ae-playhead" style={{ left: `${playhead * PX_PER_SECOND * zoom}px` }} />
             </div>
           </div>
         ))}
