@@ -50,3 +50,41 @@ test("MP3 chunking converts to int16 frames of the requested size", () => {
   assert.deepEqual(Array.from(chunks[0].right), [16383, 16383])
   assert.deepEqual(Array.from(chunks[1].left), [-32768])
 })
+
+const clip = (over = {}) => ({
+  id: "c1", track: "main", name: "One", sourceId: "s1", start: 0,
+  inPoint: 0, duration: 2, sourceDuration: 10, gain: 1, fadeIn: 0, fadeOut: 0, ...over,
+})
+
+const { buildSchedule } = load("src/audioEditor/schedule.ts", {
+  require: (id) => load(path.join("src/audioEditor", id)),
+})
+
+const scheduleState = {
+  clips: [
+    clip({ id: "c1", duration: 2, gain: 0.5, fadeIn: 0.5 }),
+    clip({ id: "c2", duration: 3 }),
+    clip({ id: "o1", track: "overlay", start: 6, duration: 2 }),
+  ],
+}
+
+test("schedule places clips at their timeline positions", () => {
+  const schedule = buildSchedule(scheduleState)
+  assert.equal(schedule.duration, 8)
+  assert.deepEqual(Array.from(schedule.entries.map((e) => Array.from([e.clipId, e.when, e.offset]))), [
+    ["c1", 0, 0],
+    ["c2", 2, 0],
+    ["o1", 6, 0],
+  ])
+})
+
+test("schedule from a playhead skips finished clips and trims the active one", () => {
+  const schedule = buildSchedule(scheduleState, 1)
+  assert.equal(schedule.duration, 7)
+  const first = schedule.entries[0]
+  assert.equal(first.clipId, "c1")
+  assert.equal(first.when, 0)
+  assert.equal(first.offset, 1)
+  assert.equal(first.duration, 1)
+  assert.equal(schedule.entries.some((e) => e.clipId === "c2"), true)
+})
