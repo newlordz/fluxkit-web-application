@@ -55,7 +55,7 @@ const expectedHidden =
 test("the catalog exposes one card per merged group and standalone tool", () => {
   assert.equal(entries.length, tools.length - expectedHidden)
   assert.equal(new Set(entries.map((entry) => entry.id)).size, entries.length)
-  assert.equal(entries.filter((entry) => entry.badge).length, 17)
+  assert.equal(entries.filter((entry) => entry.badge).length, 18)
 })
 
 test("merged cards carry their group label, blurb and badge", () => {
@@ -63,6 +63,12 @@ test("merged cards carry their group label, blurb and badge", () => {
   assert.equal(pair.name, "PDF ↔ Word")
   assert.equal(pair.badge, "2-WAY")
   assert.deepEqual(Array.from(pair.memberIds), ["pdf-to-word", "word-to-pdf"])
+
+  const media = entries.find((entry) => entry.id === "video-to-audio")
+  assert.equal(media.name, "Video ↔ Audio")
+  assert.equal(media.badge, "2-WAY")
+  assert.deepEqual(Array.from(media.memberIds), ["video-to-audio", "audio-to-video"])
+  assert.equal(catalog.catalogIdFor("audio-to-video"), "video-to-audio")
 
   const family = entries.find((entry) => entry.id === "merge-pdf")
   assert.equal(family.name, "Merge & Split")

@@ -11,6 +11,8 @@
 .ae-save-saved { color: var(--accent-text); }
 .ae-save-error { color: #d9534f; }
 .ae-notice { border: 1px solid var(--border); border-radius: 8px; background: var(--bg); padding: 10px 12px; font-size: 11px; line-height: 1.7; color: var(--text); }
+.ae-notice-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.ae-notice-row span { flex: 1; min-width: 200px; }
 .ae-readonly { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); padding: 10px 12px; }
 .ae-readonly p { font-size: 11px; color: var(--muted); margin: 0; flex: 1; }
 .ae-clip-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
@@ -27,12 +29,21 @@
 .ae-lane-track { position: relative; min-width: 100%; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); }
 .ae-lane-main .ae-lane-track { height: 72px; }
 .ae-lane-overlay .ae-lane-track { height: 56px; }
-.ae-clip { position: absolute; top: 6px; bottom: 6px; display: flex; flex-direction: column; justify-content: flex-end; gap: 3px; overflow: hidden; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-hover); padding: 5px 7px; text-align: left; touch-action: none; }
+.ae-clip-slot { position: absolute; top: 6px; bottom: 6px; transition: left .18s cubic-bezier(.2, .7, .3, 1), width .18s cubic-bezier(.2, .7, .3, 1); }
+.ae-lanes.is-dragging .ae-clip-slot { transition: none; }
+.ae-clip { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: flex-end; gap: 3px; overflow: hidden; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-hover); padding: 5px 7px; text-align: left; touch-action: none; cursor: grab; transition: transform .15s ease, box-shadow .15s ease, opacity .15s ease, border-color .15s ease; }
+.ae-clip:hover { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
+.ae-lanes.is-dragging, .ae-lanes.is-dragging .ae-clip, .ae-lanes.is-dragging .ae-trim { cursor: grabbing; }
 .ae-clip.is-selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.ae-clip.is-missing { border-style: dashed; opacity: .55; }
+.ae-clip.is-missing .ae-clip-name { color: var(--muted); }
+.ae-clip.is-dragging { z-index: 3; opacity: .92; box-shadow: 0 10px 24px rgba(0, 0, 0, .35); transform: translateY(-3px) scale(1.015); }
+@media (prefers-reduced-motion: reduce) { .ae-clip-slot, .ae-clip { transition: none; } .ae-clip.is-dragging { transform: none; } }
 .ae-clip-name { position: relative; z-index: 1; font-size: 9px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ae-wave { width: 100%; height: 100%; position: absolute; inset: 0; z-index: 0; pointer-events: none; opacity: .75; }
 .ae-playhead { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--accent); pointer-events: none; transition: left .05s linear; }
-.ae-trim { position: absolute; top: 0; bottom: 0; width: 10px; padding: 0; border: 0; background: color-mix(in srgb, var(--accent) 45%, transparent); cursor: ew-resize; touch-action: none; }
+.ae-trim { position: absolute; top: 0; bottom: 0; z-index: 2; width: 10px; padding: 0; border: 0; background: color-mix(in srgb, var(--accent) 45%, transparent); cursor: ew-resize; touch-action: none; }
+.ae-trim:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 1px; }
 .ae-trim-start { left: 0; border-radius: 7px 0 0 7px; }
 .ae-trim-end { right: 0; border-radius: 0 7px 7px 0; }
 .ae-footer { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 10px; }
@@ -44,7 +55,14 @@
 .ae-library ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .ae-project { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); padding: 10px 12px; text-align: left; }
 .ae-project span { font-size: 10px; color: var(--muted); }
+.ae-project em { font-style: normal; font-size: 10px; color: var(--muted); }
 .ae-empty, .ae-storage-note { color: var(--muted); font-size: 10px; line-height: 1.7; }
+.ae-manage { border: 1px solid var(--border); border-radius: 8px; background: var(--bg); padding: 10px 12px; font-size: 11px; line-height: 1.7; color: var(--text); }
+.ae-manage strong { display: block; margin-bottom: 2px; font-size: 11px; }
+.ae-manage p { margin: 0; }
+@media (prefers-reduced-motion: reduce) {
+  .ae-playhead { transition: none; }
+}
 @media (max-width: 650px) {
   .ae-shell { padding: 12px; }
   .ae-lane { grid-template-columns: 44px minmax(0, 1fr); }

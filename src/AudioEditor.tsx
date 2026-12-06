@@ -4,6 +4,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react"
 import {
@@ -25,6 +26,8 @@ import {
   applyHistory,
   deleteClip,
   mainInsertionIndex,
+  MAX_CLIPS_PER_LANE,
+  duplicateClip,
   moveClip,
   newHistory,
   projectDuration,
@@ -61,6 +64,24 @@ const LAST_KEY = "masterfilepro-audio-last"
 // was the same writer as the original, so neither side ever demoted the other.
 const TAB_NAME_PREFIX = "masterfilepro-audio-tab:"
 const CHANNEL_NAME = "masterfilepro-audio"
+
+// Blocked or partitioned storage throws on access; memory editing must outlive that.
+function readLocal(key: string): string | null {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function writeLocal(key: string, value: string | null) {
+  try {
+    if (value === null) localStorage.removeItem(key)
+    else localStorage.setItem(key, value)
+  } catch {
+    /* storage unavailable; the editor still works in memory */
+  }
+}
 
 type DragState = { id: string; startX: number; startY: number; origin: number; track: TrackId }
 type TrimState = { id: string; edge: "start" | "end"; startX: number; delta: number }
@@ -124,13 +145,24 @@ export default function AudioEditor({
   // Synchronous guard: `playing` only flips after resume() settles, so two fast presses
   // would both schedule nodes and the later set would orphan the earlier one.
   const startingRef = useRef(false)
+  const togglePlayRef = useRef<() => void>(() => {})
 
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle")
   const [saveNote, setSaveNote] = useState("")
+  const [conflictReload, setConflictReload] = useState(false)
   const [revision, setRevision] = useState(0)
   const [readOnly, setReadOnly] = useState(false)
   const [handoffPending, setHandoffPending] = useState(false)
   const [claimEpoch, setClaimEpoch] = useState(0)
+  const [storage, setStorage] = useState<{ usage: number; quota: number } | null>(null)
+  // Autosaves must not relabel a named project as a draft in the library.
+  const kindRef = useRef<"draft" | "saved">("draft")
+  const persistRequestedRef = useRef(false)
+  // Set when storage holds newer content than this editor; further autosaves would overwrite it.
+  const conflictRef = useRef(false)
+  const zoomTouchedRef = useRef(false)
+  const fittedRef = useRef<string | null>(null)
+  const laneTrackRef = useRef<HTMLDivElement | null>(null)
   const autosaveTimer = useRef<number | undefined>(undefined)
   const channelRef = useRef<BroadcastChannel | null>(null)
   const tabIdRef = useRef("")
@@ -141,9 +173,15 @@ export default function AudioEditor({
 
   const tabId = useMemo(() => {
     if (typeof window === "undefined") return newId()
-    if (window.name.startsWith(TAB_NAME_PREFIX)) return window.name.slice(TAB_NAME_PREFIX.length)
+    // Embedded and test windows may expose no name or deny writes; identity still works per load.
+    const current = typeof window.name === "string" ? window.name : ""
+    if (current.startsWith(TAB_NAME_PREFIX)) return current.slice(TAB_NAME_PREFIX.length)
     const created = newId()
-    window.name = `${TAB_NAME_PREFIX}${created}`
+    try {
+      window.name = `${TAB_NAME_PREFIX}${created}`
+    } catch {
+      /* sandboxed window */
+    }
     return created
   }, [])
   tabIdRef.current = tabId
@@ -189,6 +227,26 @@ export default function AudioEditor({
     return first ? `${first.name.replace(/\.[^.]+$/, "")} mix` : `Audio draft ${stamp}`
   }
 
+  // Ask once for durable storage; browsers may decline and that is fine, the save still lands.
+  function persistOnce() {
+    if (persistRequestedRef.current) return
+    persistRequestedRef.current = true
+    try {
+      void navigator.storage?.persist?.()?.catch(() => undefined)
+    } catch {
+      /* unsupported */
+    }
+  }
+
+  function refreshStorage() {
+    void storeRef.current
+      ?.estimate()
+      .then((next) => {
+        if (next) setStorage(next)
+      })
+      .catch(() => undefined)
+  }
+
   function record(kind: "draft" | "saved"): StoredProject {
     const { projectId: id, projectName: name, revision: rev } = latestRef.current
     return {
@@ -210,7 +268,7 @@ export default function AudioEditor({
 
   async function writeDraft() {
     const store = storeRef.current
-    if (!store || readOnly || stoppedRef.current) return
+    if (!store || readOnly || stoppedRef.current || conflictRef.current) return
     // A blank editor (first visit, nothing added) must not plant an empty draft in the library.
     if (latestRef.current.state.clips.length === 0 && latestRef.current.sources.size === 0) return
     // A throttled background tab can keep autosaving after another tab took the project over,
@@ -224,21 +282,48 @@ export default function AudioEditor({
       return
     }
     setSaveStatus("saving")
-    const result = await store.saveDraft(record("draft"), sourceBlobs())
+    const result = await store.saveDraft(record(kindRef.current), sourceBlobs(), tabIdRef.current)
     if (result.ok) {
       // Record the draft as last-opened so a refresh resumes it instead of a blank editor.
-      localStorage.setItem(LAST_KEY, id)
+      writeLocal(LAST_KEY, id)
+      setConflictReload(false)
+      persistOnce()
+      refreshStorage()
       noteSaved("Saved just now")
       setSummaries(await store.list())
       channelRef.current?.postMessage({ type: "saved", projectId: latestRef.current.projectId })
-    } else {
-      setSaveStatus(result.reason === "quota" ? "error" : "memory")
-      setSaveNote(
-        result.reason === "quota"
-          ? "This browser is out of space. Export your mix and delete old projects."
-          : "Saving is unavailable in this browser. Export before closing the tab.",
-      )
+      return
     }
+    if (result.reason === "conflict") {
+      const current = await store.owner(id)
+      if (current && current.tabId !== tabIdRef.current) {
+        setReadOnly(true)
+        setSaveNote("Editing continues in the other tab.")
+        setSaveStatus("idle")
+        return
+      }
+      // Our own named save committed while this queued draft was in flight; that revision is
+      // already adopted here, so treating it as foreign would block autosave for no reason.
+      if (result.latest?.revision === latestRef.current.revision) {
+        setSaveStatus("saved")
+        return
+      }
+      // Storage holds content this editor has never seen. Adopting the revision alone would let
+      // the next autosave overwrite it, so stop autosaving and be explicit about the choice.
+      conflictRef.current = true
+      setConflictReload(true)
+      setSaveStatus("error")
+      setSaveNote(
+        "A newer version of this project was saved in another tab. Reload the latest version, or use Save as copy to keep your edits.",
+      )
+      return
+    }
+    setSaveStatus(result.reason === "quota" ? "error" : "memory")
+    setSaveNote(
+      result.reason === "quota"
+        ? "This browser is out of space. Export your mix and delete old projects."
+        : "Saving is unavailable in this browser. Export before closing the tab.",
+    )
   }
 
   // saveNow takes no arguments: the current record and revision are always the latest ones.
@@ -246,8 +331,16 @@ export default function AudioEditor({
     const store = storeRef.current
     if (!store || readOnly) return
     setSaveStatus("saving")
-    const result = await store.saveProject(record("saved"), sourceBlobs(), latestRef.current.revision)
+    const result = await store.saveProject(
+      record("saved"),
+      sourceBlobs(),
+      latestRef.current.revision,
+      tabIdRef.current,
+    )
     if (result.ok) {
+      kindRef.current = "saved"
+      conflictRef.current = false
+      setConflictReload(false)
       setRevision(result.revision)
       setProjectName((name) => name || defaultName())
       latestRef.current = {
@@ -255,14 +348,20 @@ export default function AudioEditor({
         revision: result.revision,
         projectName: latestRef.current.projectName || defaultName(),
       }
+      persistOnce()
+      refreshStorage()
       noteSaved("Saved just now")
       setSummaries(await store.list())
       channelRef.current?.postMessage({ type: "saved", projectId: latestRef.current.projectId })
       return
     }
     if (result.reason === "conflict") {
+      conflictRef.current = true
+      setConflictReload(true)
       setSaveStatus("error")
-      setSaveNote("This project changed in another tab. Use Save as copy to keep your edits.")
+      setSaveNote(
+        "A newer version of this project was saved in another tab. Reload the latest version, or use Save as copy to keep your edits.",
+      )
       return
     }
     setSaveStatus(result.reason === "quota" ? "error" : "memory")
@@ -280,20 +379,26 @@ export default function AudioEditor({
       { ...record("saved"), id: fresh, name, revision: 0 },
       sourceBlobs(),
       0,
+      tabIdRef.current,
     )
     if (result.ok) {
       // Repoint only once the copy exists, so a failed write leaves the editor on the original.
+      kindRef.current = "saved"
+      conflictRef.current = false
+      setConflictReload(false)
       setProjectId(fresh)
       setProjectName(name)
       setRevision(result.revision)
       createdAtRef.current = Date.now()
+      persistOnce()
+      refreshStorage()
       latestRef.current = {
         ...latestRef.current,
         projectId: fresh,
         projectName: name,
         revision: result.revision,
       }
-      localStorage.setItem(LAST_KEY, fresh)
+      writeLocal(LAST_KEY, fresh)
       noteSaved("Saved as a copy")
       setSummaries(await store.list())
       channelRef.current?.postMessage({ type: "saved", projectId: fresh })
@@ -381,6 +486,8 @@ export default function AudioEditor({
     }
     rafRef.current = requestAnimationFrame(tick)
   }
+  // The key listener is registered once per selection; a ref hands it the latest transport.
+  togglePlayRef.current = () => void togglePlay()
 
   async function exportMix() {
     if (exporting) return
@@ -438,12 +545,23 @@ export default function AudioEditor({
     lane?.setPointerCapture(event.pointerId)
   }
 
+  // The main lane is magnetic: a dragged clip lands at the insertion point for the
+  // pointer, so preview the clip at that prospective start rather than the lane origin.
+  const mainPreviewStart = (clipId: string, dropAt: number) => {
+    const index = mainInsertionIndex(state, clipId, dropAt)
+    const others = state.clips.filter((item) => item.track === "main" && item.id !== clipId)
+    let cursor = 0
+    for (let i = 0; i < index && i < others.length; i += 1) cursor += others[i].duration
+    return cursor
+  }
+
   const moveDrag = (event: ReactPointerEvent<HTMLElement>) => {
     const drag = dragRef.current
     if (!drag) return
     const track = trackAtPoint(event.clientX, event.clientY) ?? drag.track
     const delta = (event.clientX - drag.startX) / (PX_PER_SECOND * zoom)
-    const start = track === "overlay" ? Math.max(0, drag.origin + delta) : 0
+    const dropAt = Math.max(0, drag.origin + delta)
+    const start = track === "overlay" ? dropAt : mainPreviewStart(drag.id, dropAt)
     setDragPreview({ id: drag.id, track, start })
   }
 
@@ -466,6 +584,17 @@ export default function AudioEditor({
     if (target === "overlay") {
       const start = Math.max(0, (drag.track === "overlay" ? clip.start : drag.origin) + delta)
       if (clip.track === "overlay" && Math.abs(start - clip.start) < 0.001) return
+      const overlaps = state.clips.some(
+        (other) =>
+          other.track === "overlay" &&
+          other.id !== clip.id &&
+          start < other.start + other.duration &&
+          other.start < start + clip.duration,
+      )
+      if (overlaps) {
+        setNotice("Overlay clips can't overlap. Drop it on a free spot.")
+        return
+      }
       commit((current) => moveClip(current, drag.id, "overlay", start))
       return
     }
@@ -512,8 +641,56 @@ export default function AudioEditor({
     setTrimPreview(null)
   }
 
+  const nudgeSelected = (direction: number) => {
+    if (!selectedId) return
+    const current = latestRef.current.state
+    const clip = current.clips.find((item) => item.id === selectedId)
+    if (!clip) return
+    if (clip.track === "overlay") {
+      const start = Math.max(0, clip.start + direction)
+      const overlaps = current.clips.some(
+        (other) =>
+          other.track === "overlay" &&
+          other.id !== clip.id &&
+          start < other.start + other.duration &&
+          other.start < start + clip.duration,
+      )
+      if (overlaps) {
+        setNotice("Overlay clips can't overlap. Nudge it to a free spot.")
+        return
+      }
+      if (Math.abs(start - clip.start) < 0.001) return
+      commit((next) => moveClip(next, clip.id, "overlay", start))
+      return
+    }
+    const main = current.clips.filter((item) => item.track === "main")
+    const index = main.findIndex((item) => item.id === clip.id)
+    const target = index + (direction > 0 ? 1 : -1)
+    if (target < 0 || target >= main.length) return
+    commit((next) => moveClip(next, clip.id, "main", 0, target))
+  }
+
+  // Arrow keys move a focused trim handle by a tenth of a second (one second with Shift).
+  const nudgeTrim = (event: ReactKeyboardEvent<HTMLElement>, clip: Clip, edge: "start" | "end") => {
+    const step = event.shiftKey ? 1 : 0.1
+    const direction =
+      event.key === "ArrowRight" || event.key === "ArrowUp"
+        ? step
+        : event.key === "ArrowLeft" || event.key === "ArrowDown"
+          ? -step
+          : 0
+    if (direction === 0) return
+    event.preventDefault()
+    event.stopPropagation()
+    commit((current) => trimClip(current, clip.id, edge, direction))
+  }
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null
+      // A text field keeps its own keys: Backspace edits the name and Ctrl+Z undoes typing.
+      if (target?.closest("input, textarea, select, [contenteditable='true']")) return
+      if (exportOpen || libraryOpen) return
       if (readOnly) return
       const mod = event.ctrlKey || event.metaKey
       if (mod && event.key.toLowerCase() === "z") {
@@ -521,19 +698,39 @@ export default function AudioEditor({
         setHistory(event.shiftKey ? redoHistory : undoHistory)
         return
       }
+      if (event.key === " ") {
+        // A focused toolbar control keeps Space for activation; a focused clip does not.
+        const control = target?.closest("button, a, summary")
+        if (control && !control.classList.contains("ae-clip")) return
+        event.preventDefault()
+        togglePlayRef.current()
+        return
+      }
       if ((event.key === "Delete" || event.key === "Backspace") && selectedId) {
         event.preventDefault()
         commit((current) => deleteClip(current, selectedId))
         setSelectedId(null)
+        return
+      }
+      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        if (!selectedId) return
+        event.preventDefault()
+        nudgeSelected((event.shiftKey ? 1 : 0.1) * (event.key === "ArrowRight" ? 1 : -1))
       }
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
-  }, [selectedId, commit, readOnly])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId, commit, readOnly, exportOpen, libraryOpen])
 
   useEffect(
-    () => () => stopPlayback(),
-    // Only on unmount: stopPlayback reads refs, so the first closure is still correct.
+    () => () => {
+      stopPlayback()
+      const context = contextRef.current
+      contextRef.current = null
+      if (context) void context.close().catch(() => undefined)
+    },
+    // Only on unmount: these functions read refs, so the first closure is still correct.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   )
@@ -541,6 +738,10 @@ export default function AudioEditor({
   async function addFiles(files: File[]) {
     if (readOnly) return
     for (const file of files) {
+      if (latestRef.current.state.clips.filter((clip) => clip.track === "main").length >= MAX_CLIPS_PER_LANE) {
+        setNotice("The main track is full (50 clips). Delete a clip before adding another file.")
+        return
+      }
       if (file.size > MAX_FILE) {
         setNotice(`${file.name} is over the 200 MB limit.`)
         continue
@@ -602,11 +803,17 @@ export default function AudioEditor({
       .list()
       .then(setSummaries)
       .catch(() => setNotice("Saving is unavailable in this browser."))
-    const handoff = localStorage.getItem(HANDOFF_KEY)
-    const last = handoff ?? localStorage.getItem(LAST_KEY)
-    if (handoff) localStorage.removeItem(HANDOFF_KEY)
-    if (last) void openProject(last)
-    else setLibraryOpen(true)
+    refreshStorage()
+    const handoff = readLocal(HANDOFF_KEY)
+    const last = handoff ?? readLocal(LAST_KEY)
+    if (handoff) writeLocal(HANDOFF_KEY, null)
+    // A remembered id can point at a project that was deleted or never written; fall back to
+    // the library instead of stranding the user on a blank editor with no way to pick one.
+    if (last) {
+      void openProject(last).then((opened) => {
+        if (!opened) setLibraryOpen(true)
+      })
+    } else setLibraryOpen(true)
     return () => {
       void store.close()
     }
@@ -622,7 +829,24 @@ export default function AudioEditor({
     }, 1500)
     return () => window.clearTimeout(autosaveTimer.current)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state, readOnly])
+  }, [state, readOnly, projectName, exportFormat, exportBitrate])
+
+  const hasAudio = duration > 0
+  // Start each project fitted to the lane width, until the user zooms themselves.
+  useEffect(() => {
+    if (!hasAudio || zoomTouchedRef.current || fittedRef.current === projectId) return
+    // The track itself carries the inline width, so its own clientWidth is the content length,
+    // not the visible lane: measure the row cell minus its label and the 8px grid gap.
+    const cell = laneTrackRef.current?.parentElement
+    const label = cell?.querySelector<HTMLElement>(".ae-lane-label")
+    const available = cell && label ? cell.clientWidth - label.offsetWidth - 8 : 0
+    if (available <= 0) return
+    fittedRef.current = projectId
+    const fit = available / ((duration + 2) * PX_PER_SECOND)
+    setZoom(Math.min(8, Math.max(0.5, fit)))
+    // duration comes from the render that first has audio; refitting on every edit would fight the user.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId, hasAudio])
 
   // A single named pagehide handler, removed with visibilitychange in the same cleanup.
   useEffect(() => {
@@ -709,27 +933,38 @@ export default function AudioEditor({
     [],
   )
 
-  async function openProject(id: string) {
+  async function openProject(id: string): Promise<boolean> {
     const store = storeRef.current
-    if (!store) return
+    if (!store) return false
     const stored = await store.load(id)
-    if (!stored) return
+    if (!stored) return false
+    conflictRef.current = false
     const restored = new Map<string, LoadedSource>()
+    const missing: string[] = []
     for (const meta of stored.state.sources) {
       const blob = await store.loadSource(meta.id)
-      if (!blob) continue
+      if (!blob) {
+        missing.push(meta.name)
+        continue
+      }
       try {
         const buffer = await getContext().decodeAudioData(await blob.arrayBuffer())
         restored.set(meta.id, { ...meta, buffer, file: blob })
       } catch {
-        /* source skipped; clip stays marked unavailable */
+        missing.push(meta.name)
       }
     }
     setSources(restored)
+    setNotice(
+      missing.length > 0
+        ? `Some audio couldn't be reopened: ${missing.join(", ")}. Add the file again to hear those clips.`
+        : "",
+    )
     decodedRef.current = Array.from(restored.values()).reduce(
       (sum, source) => sum + source.duration,
       0,
     )
+    kindRef.current = stored.kind
     setProjectId(stored.id)
     setProjectName(stored.name)
     setRevision(stored.revision)
@@ -737,12 +972,17 @@ export default function AudioEditor({
     setExportBitrate(stored.state.exportBitrate)
     setHistory(newHistory({ clips: stored.state.clips }))
     setLibraryOpen(false)
-    localStorage.setItem(LAST_KEY, stored.id)
+    setConflictReload(false)
+    setSaveStatus("idle")
+    setSaveNote("")
+    writeLocal(LAST_KEY, stored.id)
     stoppedRef.current = false
+    refreshStorage()
     const allowed = await store.claim(stored.id, tabIdRef.current)
     setReadOnly(!allowed)
     if (!allowed) setSaveNote("Editing continues in the other tab.")
     setHandoffPending(true)
+    return true
   }
 
   async function openFullScreen() {
@@ -753,12 +993,12 @@ export default function AudioEditor({
     stoppedRef.current = true
     setReadOnly(true)
     await store?.release(id, tabIdRef.current)
-    localStorage.setItem(HANDOFF_KEY, id)
-    localStorage.setItem(LAST_KEY, id)
+    writeLocal(HANDOFF_KEY, id)
+    writeLocal(LAST_KEY, id)
     const opened = window.open(`${location.origin}${location.pathname}#audio-editor`, "_blank")
     if (!opened) {
       // release() already ran, so either re-claim or stay read-only: never two editable editors.
-      localStorage.removeItem(HANDOFF_KEY)
+      writeLocal(HANDOFF_KEY, null)
       const allowed = store ? await store.claim(id, tabIdRef.current) : false
       if (allowed) {
         stoppedRef.current = false
@@ -784,10 +1024,17 @@ export default function AudioEditor({
       return
     }
     stoppedRef.current = false
-    setReadOnly(false)
     setSaveNote("")
     setClaimEpoch((n) => n + 1)
     channelRef.current?.postMessage({ type: "claim", projectId: id, tabId: tabIdRef.current })
+    // Adopt what is stored: the other tab may have autosaved newer edits while this one was
+    // read-only, and re-enabling this tab's older snapshot would overwrite them on the next save.
+    const restored = await openProject(id)
+    if (!restored) {
+      // Nothing was ever written for this id, so the in-memory snapshot is the only copy.
+      setReadOnly(false)
+      setSaveNote("")
+    }
   }
 
   const selected = clips.find((clip) => clip.id === selectedId) ?? null
@@ -810,7 +1057,14 @@ export default function AudioEditor({
               event.target.value = ""
             }}
           />
-          <button type="button" className="ae-ghost" onClick={() => setLibraryOpen(true)}>
+          <button
+            type="button"
+            className="ae-ghost"
+            onClick={() => {
+              refreshStorage()
+              setLibraryOpen(true)
+            }}
+          >
             <FolderOpen size={16} /> Projects
           </button>
         </div>
@@ -873,7 +1127,10 @@ export default function AudioEditor({
             type="button"
             className="ae-ghost"
             aria-label="Zoom in"
-            onClick={() => setZoom((value) => Math.min(8, value * 1.5))}
+            onClick={() => {
+              zoomTouchedRef.current = true
+              setZoom((value) => Math.min(8, value * 1.5))
+            }}
           >
             +
           </button>
@@ -881,7 +1138,10 @@ export default function AudioEditor({
             type="button"
             className="ae-ghost"
             aria-label="Zoom out"
-            onClick={() => setZoom((value) => Math.max(0.5, value / 1.5))}
+            onClick={() => {
+              zoomTouchedRef.current = true
+              setZoom((value) => Math.max(0.5, value / 1.5))
+            }}
           >
             −
           </button>
@@ -917,9 +1177,14 @@ export default function AudioEditor({
       )}
 
       {(notice || saveNote) && (
-        <p className="ae-notice" role="status">
-          {notice || saveNote}
-        </p>
+        <div className="ae-notice ae-notice-row" role="status">
+          <span>{conflictReload && saveNote ? saveNote : notice || saveNote}</span>
+          {conflictReload && (
+            <button type="button" className="ae-ghost" onClick={() => void openProject(projectId)}>
+              Reload latest
+            </button>
+          )}
+        </div>
       )}
 
       {selected && (
@@ -947,16 +1212,17 @@ export default function AudioEditor({
           <button
             type="button"
             className="ae-ghost"
-            onClick={() =>
-              commit((current) =>
-                addClip(current, {
-                  ...selected,
-                  id: newId(),
-                  name: `${selected.name} copy`,
-                  start: selected.track === "overlay" ? selected.start + selected.duration : 0,
-                }),
-              )
-            }
+            disabled={readOnly || clips.filter((clip) => clip.track === selected.track).length >= MAX_CLIPS_PER_LANE}
+            onClick={() => {
+              const copyId = newId()
+              const next = duplicateClip(state, selected.id, copyId)
+              if (next === state) {
+                setNotice("No room for a copy: the track is full, or the overlay spot is taken.")
+                return
+              }
+              commit(() => next)
+              setSelectedId(copyId)
+            }}
           >
             <Copy size={16} /> Duplicate
           </button>
@@ -996,7 +1262,10 @@ export default function AudioEditor({
         </div>
       )}
 
-      <div className="ae-lanes" style={{ "--ae-zoom": zoom } as CSSProperties}>
+      <div
+        className={`ae-lanes${dragPreview || trimPreview ? " is-dragging" : ""}`}
+        style={{ "--ae-zoom": zoom } as CSSProperties}
+      >
         {(["main", "overlay"] as const).map((track) => (
           <div
             className={`ae-lane ae-lane-${track}`}
@@ -1009,6 +1278,7 @@ export default function AudioEditor({
             <div
               className="ae-lane-track"
               data-track={track}
+              ref={track === "main" ? laneTrackRef : undefined}
               style={{ width: `${Math.max(100, (duration + 2) * PX_PER_SECOND * zoom)}px` }}
               onPointerDown={(event) => {
                 // Empty lane only: a clip (or its trim handle) starts a drag instead.
@@ -1022,6 +1292,7 @@ export default function AudioEditor({
                 .map((clip) => {
                   const preview = dragPreview?.id === clip.id ? dragPreview : null
                   const trim = trimPreview?.id === clip.id ? trimPreview : null
+                  const missingSource = !sources.has(clip.sourceId)
                   const shownStart = preview ? preview.start : clip.start
                   const pixels = PX_PER_SECOND * zoom
                   let left = shownStart * pixels
@@ -1035,18 +1306,21 @@ export default function AudioEditor({
                     }
                   }
                   return (
-                    <button
-                      type="button"
-                      key={clip.id}
-                      className={`ae-clip${selectedId === clip.id ? " is-selected" : ""}`}
-                      style={{ left: `${left}px`, width: `${width}px` }}
-                      onClick={() => setSelectedId(clip.id)}
-                      onPointerDown={(event) => startDrag(event, clip)}
-                      onPointerMove={moveDrag}
-                      onPointerUp={endDrag}
-                    >
-                      <span className="ae-clip-name">{clip.name}</span>
-                      <ClipWave source={sources.get(clip.sourceId)} />
+                    <div key={clip.id} className="ae-clip-slot" style={{ left: `${left}px`, width: `${width}px` }}>
+                      <button
+                        type="button"
+                        className={`ae-clip${selectedId === clip.id ? " is-selected" : ""}${preview ? " is-dragging" : ""}${missingSource ? " is-missing" : ""}`}
+                        title={missingSource ? "This clip's audio file is missing. Add the file again to hear it." : undefined}
+                        onClick={() => setSelectedId(clip.id)}
+                        onPointerDown={(event) => startDrag(event, clip)}
+                        onPointerMove={moveDrag}
+                        onPointerUp={endDrag}
+                      >
+                        <span className="ae-clip-name">
+                          {missingSource ? `${clip.name} · missing file` : clip.name}
+                        </span>
+                        <ClipWave source={sources.get(clip.sourceId)} />
+                      </button>
                       <span
                         className="ae-trim ae-trim-start"
                         role="slider"
@@ -1055,6 +1329,7 @@ export default function AudioEditor({
                         aria-valuemax={Math.round(clip.duration * 100) / 100}
                         aria-valuenow={Math.round(clip.inPoint * 100) / 100}
                         tabIndex={0}
+                        onKeyDown={(event) => nudgeTrim(event, clip, "start")}
                         onPointerDown={(event) => startTrim(event, clip, "start")}
                         onPointerMove={moveTrim}
                         onPointerUp={endTrim}
@@ -1068,12 +1343,13 @@ export default function AudioEditor({
                         aria-valuemax={Math.round(clip.duration * 100) / 100}
                         aria-valuenow={Math.round(clip.duration * 100) / 100}
                         tabIndex={0}
+                        onKeyDown={(event) => nudgeTrim(event, clip, "end")}
                         onPointerDown={(event) => startTrim(event, clip, "end")}
                         onPointerMove={moveTrim}
                         onPointerUp={endTrim}
                         onPointerCancel={cancelTrim}
                       />
-                    </button>
+                    </div>
                   )
                 })}
               <div className="ae-playhead" style={{ left: `${playhead * PX_PER_SECOND * zoom}px` }} />
@@ -1127,8 +1403,13 @@ export default function AudioEditor({
           onOpen={(id) => void openProject(id)}
           onNew={() => {
             const id = newId()
+            kindRef.current = "draft"
+            conflictRef.current = false
+            setConflictReload(false)
+            zoomTouchedRef.current = false
+            fittedRef.current = null
             setProjectId(id)
-            localStorage.setItem(LAST_KEY, id)
+            writeLocal(LAST_KEY, id)
             setProjectName("")
             setHistory(newHistory({ clips: [] }))
             setSources(new Map())
@@ -1148,8 +1429,10 @@ export default function AudioEditor({
               .deleteProject(id)
               .then(() => store.list())
               .then(setSummaries)
+              .then(refreshStorage)
           }}
           onClose={() => setLibraryOpen(false)}
+          storage={storage}
           storageNote="Projects stay in this browser. Clearing site data removes them."
         />
       )}
@@ -1161,7 +1444,8 @@ function ClipWave({ source }: { source?: LoadedSource }) {
   const ref = useRef<HTMLCanvasElement | null>(null)
   useEffect(() => {
     if (!ref.current || !source) return
-    drawWaveform(ref.current, computePeaks(source.buffer, 160), "#f7b955")
+    const accent = getComputedStyle(ref.current).getPropertyValue("--accent").trim() || "#f7b955"
+    drawWaveform(ref.current, computePeaks(source.buffer, 160), accent)
   }, [source])
   return <canvas ref={ref} className="ae-wave" aria-hidden />
 }

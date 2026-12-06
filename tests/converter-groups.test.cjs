@@ -43,7 +43,7 @@ const { tools } = loadSource("config")
 const toolById = new Map(tools.map((tool) => [tool.id, tool]))
 
 test("every mirrored converter group points at real, available tools", () => {
-  assert.equal(groups.CONVERTER_GROUPS.length, 4)
+  assert.equal(groups.CONVERTER_GROUPS.length, 5)
   for (const group of groups.CONVERTER_GROUPS) {
     assert.equal(group.members.length, 2, group.id)
     for (const id of group.members) {

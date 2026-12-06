@@ -137,19 +137,17 @@ hidden in favour of explicit up/down buttons on touch (`(hover: none)`).
 
 ### 5.1 Sign-in requirement for Build only
 
-`Tool` has no sign-in field (`src/config.ts:225`), so this adds one optional property:
+The gate lives inside the tool, not the router. `Tool` gains no sign-in field, and
+`App.tsx` is unchanged: `resume-checker` keeps rendering normally for everyone, so the
+free checker is never behind a wall and a signed-out visitor is never bounced to a sign-in
+page just to score a resume.
 
-```ts
-interface Tool {
-  // ...existing
-  requiresSignIn?: boolean
-}
-```
+Inside `ResumeStudio`, Build mode checks `getCurrentUser()` on render and on every
+`onAuthStateChanged`. Signed out, the Build pane renders `ResumeSignInPrompt` in place of
+the editor and preview. Check mode stays fully usable beside it.
 
-`resume-checker` gets `requiresSignIn: true`. In `App.tsx`, the route branch keeps its
-existing logic and adds one case: when `selected.requiresSignIn && !currentUser`, render
-`ResumeSignInPrompt` instead of the tool. The prompt is deliberately *not*
-`ProActivationModal` — nothing is for sale here.
+The prompt is deliberately *not* `ProActivationModal` — that surface says "Account
+Required to Subscribe" and shows pricing, and nothing here is for sale.
 
 - Copy: "Resume Studio's builder saves your draft to your account. Sign in to start,
   or use the checker without an account."
@@ -161,8 +159,8 @@ existing logic and adds one case: when `selected.requiresSignIn && !currentUser`
 - Signing out while in Build mode returns the user to the prompt and does not delete the
   saved draft.
 
-`requiresSignIn` must not affect tier logic. `getToolTier`, `canUserAccessTool` and
-`canUseToolNow` are untouched; the resume tool stays standard tier.
+No tier logic changes: `getToolTier`, `canUserAccessTool` and `canUseToolNow` are
+untouched, and the resume tool stays standard tier.
 
 ### 5.2 Device-local autosave
 
@@ -171,12 +169,13 @@ existing logic and adds one case: when `selected.requiresSignIn && !currentUser`
 - A single record per user — no library, no naming. Signing in as a different user in the
   same browser yields that user's own draft; a signed-out visitor never reads a draft.
 - Autosave debounces 800 ms after the last edit and flushes on `pagehide` and
-  `visibilitychange` (hidden). The status pill shows "Saving…", "Saved", or
-  "Couldn't save — export to keep your work".
+  `visibilitychange` (hidden). The status line reads "Draft saved on this device",
+  "Saving…", "Saved on this device", or "Not saved"; a failure also shows a banner with
+  the reason so the user knows to export.
 - Opening the tool with a stored draft restores it and shows a dismissible
   "Restored your saved draft" note. No modal, no blocking dialog.
-- **Clear saved draft** sits behind the overflow menu, asks once, deletes the record and
-  resets the editor to the blank start.
+- **Clear saved draft** is a labelled control in the editor toolbar, asks once, deletes the
+  record and resets the editor to the blank start.
 - `revision` guards a second tab: a save whose base revision is stale is refused, and the
   UI offers "Reload the newer version" or "Overwrite with mine". The first save claims
   revision 1.
@@ -376,12 +375,12 @@ framework-free and directly unit-testable; only the `.tsx` files import React. T
 
 Existing file edits:
 
-- `src/config.ts` — add `requiresSignIn?: boolean` to `Tool` (and to the `tool()` factory
-  signature), set it on the `resume-checker` entry; update the card description to
-  mention building.
+- `src/config.ts` — retitle the `resume-checker` card to "Resume Studio" and update the
+  description to mention building. No new `Tool` field.
 - `src/EverydayTools.tsx` — replace the inline `ResumeCheckerTool` body with
   `<ResumeStudio />`; keep the Check UI as a component inside it.
-- `src/App.tsx` — sign-in gate branch for `requiresSignIn` before the daily-tool branch.
+- `src/App.tsx` — no change. The Build gate is inside the studio (§5.1), so Check mode
+  stays reachable while signed out.
 - `src/everydayToolIds.ts` — no change (id stays `resume-checker`; the route must not move,
   so existing links and search results keep working).
 - `src/toolSearch.ts` — add a synonym group `["resume", "cv", "ats", "curriculum", "vitae"]`.
@@ -429,8 +428,9 @@ Existing file edits:
 6. **Storage tests (`fake-indexeddb`, already a dev dependency):** save/load roundtrip,
    per-user isolation, stale revision refused, clear removes the record, and a thrown
    quota error surfaces as the failure status.
-7. **Gate tests:** `requiresSignIn` present on the resume entry only; `getToolTier`
-   unaffected; the existing `everyday-utils` scoring test still passes unchanged.
+7. **Gate tests:** the shell renders the sign-in prompt for a signed-out Build attempt
+   while Check stays usable, and `getToolTier` is unaffected; the existing
+   `everyday-utils` scoring test still passes unchanged.
 8. **Static checks:** `npx tsc --noEmit`, `npm run build`, plus the usual bundled
    formatter warning from project memory — re-run both after `npm run format`.
 9. **Manual browser pass (in-app browser):** paste a real resume → verify every section is

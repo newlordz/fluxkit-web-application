@@ -52,6 +52,8 @@ export const TOOL_IDS = [
   "qr-event",
   "audio-editor",
   "audio-text",
+  "video-to-audio",
+  "audio-to-video",
   "ocr",
   "password",
   "zip",

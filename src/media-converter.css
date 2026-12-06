@@ -1,0 +1,26 @@
+.mc-shell { display: flex; flex-direction: column; gap: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); padding: 18px; }
+.mc-switch { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 4px; }
+.mc-switch button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 40px; border-radius: 7px; font-size: 12px; color: var(--muted); }
+.mc-switch button[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: 0 1px 4px rgba(0, 0, 0, .15); }
+.mc-lead { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.7; }
+.mc-drop { display: flex; flex-direction: column; align-items: center; gap: 10px; border: 1px dashed var(--border); border-radius: 10px; padding: 22px 16px; text-align: center; }
+.mc-drop p { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.6; }
+.mc-cover { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; color: var(--muted); font-size: 11px; }
+.mc-cover small { opacity: .8; }
+.mc-progress { display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--border); border-radius: 9px; padding: 12px; }
+.mc-progress progress { width: 100%; height: 6px; accent-color: var(--accent); }
+.mc-progress > div { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; }
+.mc-progress > button { align-self: flex-start; }
+.mc-error { margin: 0; border: 1px solid rgba(217, 83, 79, .35); border-radius: 8px; background: rgba(217, 83, 79, .08); padding: 10px 12px; color: #d9534f; font-size: 11px; line-height: 1.6; }
+.mc-result { display: flex; flex-direction: column; gap: 10px; border: 1px solid var(--border); border-radius: 9px; padding: 12px; }
+.mc-result p { margin: 0; font-size: 12px; }
+.mc-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.mc-privacy { margin: 0; color: var(--muted); font-size: 10px; }
+.mc-shell .ae-primary, .mc-shell .ae-ghost { display: inline-flex; align-items: center; gap: 7px; min-height: 38px; padding: 9px 14px; border-radius: 8px; font-size: 12px; text-decoration: none; }
+.mc-shell .ae-primary { background: var(--accent); color: #fff; }
+.mc-shell .ae-primary:disabled { opacity: .5; cursor: not-allowed; }
+.mc-shell .ae-ghost { border: 1px solid var(--border); color: var(--text); background: transparent; }
+@media (max-width: 650px) {
+  .mc-shell { padding: 14px; }
+  .mc-switch button { min-height: 44px; font-size: 11px; }
+}

@@ -780,6 +780,11 @@ test("Tier 4 [Scenario 3]: Complete Navigation Loop & 404 Resilient Routing", ()
 
     assert.ok(html.length > 500, `Expected HTML length > 500 on #${route}`)
 
+    if (route === "audio") {
+      // The category must include the editor's own card, not merely render any audio page.
+      assert.match(html, /Audio Editor/)
+    }
+
     if (route === "non-existent-tool-xyz") {
       assert.match(html, /404 · A SMALL DETOUR/)
       assert.match(html, /This page isn’t in the toolkit/)

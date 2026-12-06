@@ -43,8 +43,8 @@
 | `src/resumeStudio/ResumeSignInPrompt.tsx` | Build-mode sign-in gate |
 | `src/ResumeStudio.tsx` | Shell: mode switch, auth gate, restore banner, layout, autosave wiring |
 | `src/resume-studio.css` | Editor, preview and print stylesheet |
-| `src/config.ts` | `requiresSignIn?: boolean` on `Tool`; card title/description |
-| `src/App.tsx` | Sign-in gate branch before the daily-tool branch |
+| `src/config.ts` | Card title/description only — no new `Tool` field |
+| `src/App.tsx` | Untouched — the gate lives inside the studio |
 | `src/EverydayTools.tsx` | Mount `<ResumeStudio />`; delete the inline checker body |
 | `src/toolSearch.ts` | Resume/CV/ATS synonym group |
 | `tests/resume-studio-model.test.cjs` | Model + history + `documentText` |
@@ -3129,6 +3129,8 @@ test("reorder and visibility controls are real buttons with accessible names", (
   assert.match(html, /aria-label="Move Summary up"/)
   assert.match(html, /aria-label="Move Summary down"/)
   assert.match(html, /aria-label="Hide Summary from the export"/)
+  // Dragging is a shortcut; the arrow buttons above are the keyboard path.
+  assert.match(html, /aria-label="Drag Summary to reorder"/)
 })
 ```
 
@@ -3143,7 +3145,7 @@ Create `src/resumeStudio/ResumeEditor.tsx`:
 
 ```tsx
 import { useEffect, useRef, useState } from "react"
-import { ArrowDown, ArrowUp, Eye, EyeOff, Plus, Trash2, X } from "lucide-react"
+import { ArrowDown, ArrowUp, Eye, EyeOff, GripVertical, Plus, Trash2, X } from "lucide-react"
 import {
   addBullet,
   addEntry,
@@ -3176,6 +3178,17 @@ const HEADER_FIELDS: Array<{ key: keyof ResumeHeader; label: string; placeholder
   { key: "location", label: "Location", placeholder: "Accra, Ghana", type: "text" },
   { key: "link", label: "Website or LinkedIn", placeholder: "linkedin.com/in/ama", type: "url" },
 ]
+
+interface DragState {
+  dragIndex: number | null
+  overIndex: number | null
+  armedIndex: number | null
+  onArm(index: number): void
+  onStart(index: number): void
+  onOver(index: number): void
+  onDrop(index: number): void
+  onEnd(): void
+}
 
 const ENTRY_SECTIONS: SectionKind[] = ["experience", "education", "projects", "certifications"]
 
@@ -3448,6 +3461,7 @@ function SectionCard({
   total,
   onChange,
   focusTarget,
+  drag,
 }: {
   doc: ResumeDocument
   section: Section
@@ -3455,6 +3469,7 @@ function SectionCard({
   total: number
   onChange(next: ResumeDocument): void
   focusTarget: string | null
+  drag: DragState
 }) {
   const [open, setOpen] = useState(true)
   const headingRef = useRef<HTMLInputElement | null>(null)
@@ -3470,8 +3485,36 @@ function SectionCard({
   const itemCount = (section.items ?? []).length + (section.skills?.length ?? 0)
 
   return (
-    <section className={section.visible ? "resume-section" : "resume-section is-hidden"}>
+    <section
+      className={`resume-section${section.visible ? "" : " is-hidden"}${
+        drag.dragIndex === index ? " is-dragging" : ""
+      }${drag.overIndex === index ? " is-drop-target" : ""}`}
+      draggable={drag.armedIndex === index}
+      onDragStart={() => drag.onStart(index)}
+      onDragOver={(event) => {
+        event.preventDefault()
+        drag.onOver(index)
+      }}
+      onDrop={(event) => {
+        event.preventDefault()
+        drag.onDrop(index)
+      }}
+      onDragEnd={drag.onEnd}
+    >
       <header className="resume-section-head">
+        <button
+          type="button"
+          className="resume-drag-handle"
+          aria-label={`Drag ${section.heading} to reorder`}
+          title="Drag to reorder"
+          // Only the handle arms dragging, so text inside the section stays selectable.
+          // Keyboard users get the arrow buttons instead.
+          tabIndex={-1}
+          onPointerDown={() => drag.onArm(index)}
+          onPointerUp={drag.onEnd}
+        >
+          <GripVertical size={14} />
+        </button>
         <input
           ref={headingRef}
           className="resume-section-title"
@@ -3558,6 +3601,9 @@ function SectionCard({
 export default function ResumeEditor({ doc, onChange, focusTarget }: EditorProps) {
   const nameRef = useRef<HTMLInputElement | null>(null)
   const sectionsRef = useRef<HTMLDivElement | null>(null)
+  const [dragIndex, setDragIndex] = useState<number | null>(null)
+  const [overIndex, setOverIndex] = useState<number | null>(null)
+  const [armedIndex, setArmedIndex] = useState<number | null>(null)
 
   useEffect(() => {
     if (focusTarget === "name" && nameRef.current) {
@@ -3568,6 +3614,28 @@ export default function ResumeEditor({ doc, onChange, focusTarget }: EditorProps
       sectionsRef.current.scrollIntoView({ block: "start" })
     }
   }, [focusTarget])
+
+  const drag: DragState = {
+    dragIndex,
+    overIndex,
+    armedIndex,
+    onArm: setArmedIndex,
+    onStart: setDragIndex,
+    onOver: setOverIndex,
+    onDrop: (target) => {
+      if (dragIndex !== null && dragIndex !== target) {
+        onChange(moveSection(doc, doc.sections[dragIndex].id, target - dragIndex))
+      }
+      setDragIndex(null)
+      setOverIndex(null)
+      setArmedIndex(null)
+    },
+    onEnd: () => {
+      setDragIndex(null)
+      setOverIndex(null)
+      setArmedIndex(null)
+    },
+  }
 
   return (
     <div className="resume-editor">
@@ -3614,6 +3682,7 @@ export default function ResumeEditor({ doc, onChange, focusTarget }: EditorProps
             total={doc.sections.length}
             onChange={onChange}
             focusTarget={focusTarget}
+            drag={drag}
           />
         ))}
       </div>
@@ -3777,7 +3846,7 @@ Expected: FAIL — `ENOENT` for `ResumePreview.tsx`.
 Create `src/resumeStudio/ResumePreview.tsx`:
 
 ```tsx
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { AlertTriangle, Copy, Download, FileText, Loader2, Printer } from "lucide-react"
 import {
   canExport,
@@ -3815,6 +3884,41 @@ function download(name: string, data: BlobPart, type: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1500)
 }
 
+// The page lays out at true print width in points, which the browser converts to
+// CSS pixels. Shrink it to the column so nothing is clipped; never scale above
+// 1:1. Measuring offsetWidth keeps the comparison in the same unit as the frame.
+// Scaling happens from the top-left, so the page is nudged right to stay centred.
+function useFitScale() {
+  const frameRef = useRef<HTMLDivElement | null>(null)
+  const pageRef = useRef<HTMLDivElement | null>(null)
+  const [scale, setScale] = useState(1)
+  const [frameHeight, setFrameHeight] = useState(0)
+  const [offsetX, setOffsetX] = useState(0)
+
+  useEffect(() => {
+    const frame = frameRef.current
+    const page = pageRef.current
+    if (!frame || !page) return
+    const measure = () => {
+      const available = frame.clientWidth
+      const width = page.offsetWidth
+      if (available <= 0 || width <= 0) return
+      const next = Math.min(1, available / width)
+      setScale(next)
+      setOffsetX(Math.max(0, (available - width * next) / 2))
+      setFrameHeight(page.offsetHeight * next)
+    }
+    measure()
+    if (typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(measure)
+    observer.observe(frame)
+    observer.observe(page)
+    return () => observer.disconnect()
+  }, [])
+
+  return { frameRef, pageRef, scale, frameHeight, offsetX }
+}
+
 export default function ResumePreview({ doc, onChange, notify, onFocusField }: PreviewProps) {
   const [busy, setBusy] = useState<"pdf" | "docx" | null>(null)
   const [blocked, setBlocked] = useState<string | null>(null)
@@ -3822,6 +3926,7 @@ export default function ResumePreview({ doc, onChange, notify, onFocusField }: P
   const spec = TEMPLATES[doc.template]
   const page = PAGE_SIZES[doc.pageSize]
   const layout = useMemo(() => paginate(doc, spec, doc.pageSize), [doc, spec])
+  const fit = useFitScale()
 
   const requireContent = (): boolean => {
     const check = canExport(doc)
@@ -3933,53 +4038,64 @@ export default function ResumePreview({ doc, onChange, notify, onFocusField }: P
       {blocked && <p className="resume-blocked">{blocked}</p>}
 
       <div className="resume-preview-scroll">
-        {/* Layout numbers are PDF points; emitting them unitless would render 10.5px text. */}
         <div
-          className={`resume-page template-${spec.id}`}
-          style={{
-            width: `${page.width}pt`,
-            minHeight: `${page.height}pt`,
-            padding: `${spec.marginTop}pt ${spec.marginX}pt ${spec.marginBottom}pt`,
-            fontFamily: spec.cssFontFamily,
-            fontSize: `${spec.bodySize}pt`,
-            lineHeight: spec.lineHeight,
-          }}
+          ref={fit.frameRef}
+          className="resume-preview-frame"
+          style={{ height: fit.frameHeight ? `${fit.frameHeight}px` : undefined }}
         >
-          {layout.pages.map((lines, pageIndex) => (
-            <div className="resume-page-body" key={pageIndex}>
-              {lines.map((line, index) =>
-                line.kind === "gap" ? (
-                  <div key={index} style={{ height: `${line.size}pt` }} />
-                ) : (
-                  <div
-                    key={index}
-                    className={`resume-line resume-line--${line.kind}`}
-                    style={{
-                      marginLeft: `${line.indent}pt`,
-                      fontSize: `${line.size}pt`,
-                      fontWeight: line.bold ? 700 : 400,
-                      textTransform:
-                        line.kind === "heading" || (line.kind === "name" && spec.nameCaps)
-                          ? "uppercase"
+          {/* Layout numbers are PDF points; emitting them unitless would render 10.5px text. */}
+          <div
+            ref={fit.pageRef}
+            className={`resume-page template-${spec.id}`}
+            style={{
+              width: `${page.width}pt`,
+              minHeight: `${page.height}pt`,
+              padding: `${spec.marginTop}pt ${spec.marginX}pt ${spec.marginBottom}pt`,
+              fontFamily: spec.cssFontFamily,
+              fontSize: `${spec.bodySize}pt`,
+              lineHeight: spec.lineHeight,
+              transform: `translateX(${fit.offsetX}px) scale(${fit.scale})`,
+              transformOrigin: "top left",
+            }}
+          >
+            {layout.pages.map((lines, pageIndex) => (
+              <div className="resume-page-body" key={pageIndex}>
+                {lines.map((line, index) =>
+                  line.kind === "gap" ? (
+                    <div key={index} style={{ height: `${line.size}pt` }} />
+                  ) : (
+                    <div
+                      key={index}
+                      className={`resume-line resume-line--${line.kind}`}
+                      style={{
+                        marginLeft: `${line.indent}pt`,
+                        fontSize: `${line.size}pt`,
+                        fontWeight: line.bold ? 700 : 400,
+                        textTransform:
+                          line.kind === "heading" || (line.kind === "name" && spec.nameCaps)
+                            ? "uppercase"
+                            : undefined,
+                        letterSpacing:
+                          line.kind === "name" && spec.nameTracking
+                            ? `${spec.nameTracking}px`
+                            : undefined,
+                        borderTop: line.ruleAbove
+                          ? `1px solid ${spec.accent ?? "rgba(120,120,120,0.5)"}`
                           : undefined,
-                      letterSpacing:
-                        line.kind === "name" && spec.nameTracking ? `${spec.nameTracking}px` : undefined,
-                      borderTop: line.ruleAbove
-                        ? `1px solid ${spec.accent ?? "rgba(120,120,120,0.5)"}`
-                        : undefined,
-                      paddingTop: line.ruleAbove ? 4 : undefined,
-                      color: line.kind === "heading" && spec.accent ? spec.accent : undefined,
-                    }}
-                  >
-                    {line.text}
-                  </div>
-                ),
-              )}
-              {pageIndex < layout.pages.length - 1 && (
-                <div className="resume-page-break" aria-hidden="true" />
-              )}
-            </div>
-          ))}
+                        paddingTop: line.ruleAbove ? 4 : undefined,
+                        color: line.kind === "heading" && spec.accent ? spec.accent : undefined,
+                      }}
+                    >
+                      {line.text}
+                    </div>
+                  ),
+                )}
+                {pageIndex < layout.pages.length - 1 && (
+                  <div className="resume-page-break" aria-hidden="true" />
+                )}
+              </div>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -4211,6 +4327,7 @@ export default function ResumeStudio({ navigate }: { navigate?: (page: string) =
   const [focusTarget, setFocusTarget] = useState<string | null>(null)
   const [saveState, setSaveState] = useState<SaveState>("idle")
   const [saveMessage, setSaveMessage] = useState("")
+  const [staleDoc, setStaleDoc] = useState<ResumeDocument | null>(null)
   const [restored, setRestored] = useState(false)
   const [jobDescription, setJobDescription] = useState("")
   const [mobileView, setMobileView] = useState<"edit" | "preview">("edit")
@@ -4280,13 +4397,42 @@ export default function ResumeStudio({ navigate }: { navigate?: (page: string) =
         savedDocRef.current = next
         setSaveState("saved")
         setSaveMessage("Saved on this device")
+        // Best effort: ask the browser to exempt this draft from storage eviction.
+        void navigator.storage?.persist?.().catch(() => undefined)
         return
       }
       setSaveState("error")
       setSaveMessage(result.message)
+      if (result.reason === "stale") setStaleDoc(next)
     },
     [],
   )
+
+  async function reloadStaleDraft() {
+    const store = storeRef.current
+    const currentUser = getCurrentUser()
+    if (!store || !currentUser) return
+    const record = await store.load(currentUser.id)
+    if (!record) return
+    revisionRef.current = record.revision
+    savedDocRef.current = record.document
+    setHistory(createHistory(record.document))
+    setStaleDoc(null)
+    setSaveState("saved")
+    setSaveMessage("Reloaded the saved version")
+  }
+
+  async function overwriteStaleDraft() {
+    const store = storeRef.current
+    const currentUser = getCurrentUser()
+    const mine = staleDoc
+    if (!store || !currentUser || !mine) return
+    const record = await store.load(currentUser.id)
+    if (!record) return
+    revisionRef.current = record.revision
+    setStaleDoc(null)
+    await persist(mine)
+  }
 
   useEffect(() => {
     if (!user || mode !== "build") return
@@ -4439,7 +4585,21 @@ export default function ResumeStudio({ navigate }: { navigate?: (page: string) =
         </div>
       )}
 
-      {saveState === "error" && <div className="resume-banner resume-banner--error">{saveMessage}</div>}
+      {saveState === "error" && (
+        <div className="resume-banner resume-banner--error">
+          <span>{saveMessage}</span>
+          {staleDoc && (
+            <span className="resume-banner-actions">
+              <button type="button" className="text-button" onClick={reloadStaleDraft}>
+                Reload the newer version
+              </button>
+              <button type="button" className="text-button" onClick={overwriteStaleDraft}>
+                Overwrite with mine
+              </button>
+            </span>
+          )}
+        </div>
+      )}
 
       {isBlank && (
         <section className="panel resume-start">
@@ -4842,6 +5002,29 @@ Create `src/resume-studio.css`. The app's tokens are `--bg`, `--surface`, `--sur
   opacity: 0.55;
 }
 
+.resume-section.is-dragging {
+  opacity: 0.4;
+}
+
+.resume-section.is-drop-target {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.resume-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: grab;
+  touch-action: none;
+}
+
 .resume-section-head {
   display: flex;
   align-items: center;
@@ -5038,6 +5221,13 @@ Create `src/resume-studio.css`. The app's tokens are `--bg`, `--surface`, `--sur
 .resume-banner--error {
   border-color: var(--danger-ink);
   color: var(--danger-ink);
+  flex-wrap: wrap;
+}
+
+.resume-banner-actions {
+  display: flex;
+  gap: 12px;
+  margin-left: auto;
 }
 
 .resume-start {
@@ -5113,8 +5303,14 @@ Create `src/resume-studio.css`. The app's tokens are `--bg`, `--surface`, `--sur
   padding: 8px 0;
 }
 
+.resume-preview-frame {
+  position: relative;
+  width: 100%;
+}
+
 .resume-page {
-  margin: 0 auto;
+  /* Scaled from the top-left inside the frame, so it must not self-centre. */
+  margin: 0;
   background: #ffffff;
   color: #111827;
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
@@ -5203,6 +5399,13 @@ Create `src/resume-studio.css`. The app's tokens are `--bg`, `--surface`, `--sur
   }
 }
 
+/* On touch there is no hover drag affordance; the arrow buttons are the way to reorder. */
+@media (hover: none) {
+  .resume-drag-handle {
+    display: none;
+  }
+}
+
 @media (max-width: 400px) {
   .resume-field-row,
   .resume-field-row--three {
@@ -5211,10 +5414,6 @@ Create `src/resume-studio.css`. The app's tokens are `--bg`, `--surface`, `--sur
 
   .resume-section-tools {
     flex-wrap: wrap;
-  }
-
-  .resume-page {
-    font-size: 9pt;
   }
 }
 
@@ -5238,6 +5437,11 @@ Create `src/resume-studio.css`. The app's tokens are `--bg`, `--surface`, `--sur
     margin: 0 !important;
     padding: 12mm !important;
     box-shadow: none !important;
+    transform: none !important;
+  }
+
+  .resume-preview-frame {
+    height: auto !important;
   }
 
   .resume-page-break {
@@ -5306,12 +5510,12 @@ Open the running dev server and walk the flow, watching the console for errors:
 
 1. Open the Resume Studio card; confirm Check mode works with no account and the original checker copy is intact.
 2. Paste a resume, click **Split into sections**, confirm sections and bullets appear and the parse note reports counts.
-3. Edit a header field and a bullet; add and remove a skill; reorder a section; hide and re-show it; undo and redo.
-4. Switch through all three templates and both page sizes; confirm the page box and type change.
+3. Edit a header field and a bullet; add and remove a skill; reorder a section with the arrow buttons, then drag it by the grip handle; confirm text inside the section is still selectable; hide and re-show a section; undo and redo.
+4. Switch through all three templates and both page sizes; confirm the page box and type change, and that the preview shrinks to the column instead of clipping at 900 px and 360 px.
 5. Export PDF, Print / Save as PDF, DOCX, and copy text; open the PDF and DOCX and confirm content matches the preview.
 6. Sign out; open Build; confirm the sign-in prompt appears with the free-checker escape hatch and no pricing.
 7. Sign in, edit, refresh; confirm the draft restores and the restore banner shows.
-8. Open a second tab on the same account, edit there, then save in the first tab; confirm the stale save is rejected with a visible message rather than silently overwriting.
+8. Open a second tab on the same account, edit there, then edit in the first tab; confirm the stale save is refused and both **Reload the newer version** and **Overwrite with mine** appear and each does what it says.
 9. Resize to 360 px; confirm the edit/preview toggle appears and only one column shows.
 10. Delete the draft; confirm the confirmation dialog appears and the draft clears.
 

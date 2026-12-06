@@ -64,6 +64,20 @@ test("a draft save never lowers the stored revision", async () => {
   assert.equal(stale.reason, "conflict")
 })
 
+test("a draft from a stale snapshot is rejected instead of overwriting newer content", async () => {
+  const store = fresh()
+  await store.saveDraft(project({ state: { ...project().state, exportBitrate: 128 } }), [])
+  await store.saveProject(project({ name: "Mix", revision: 0 }), [], 0)
+  const stale = await store.saveDraft(project({ state: { ...project().state, exportBitrate: 320 }, revision: 0 }))
+  assert.equal(stale.ok, false)
+  assert.equal(stale.reason, "conflict")
+  assert.equal(stale.latest.revision, 1)
+  const loaded = await store.load("p1")
+  assert.equal(loaded.name, "Mix")
+  assert.equal(loaded.state.exportBitrate, 128)
+  assert.equal(loaded.revision, 1)
+})
+
 test("a rejected stale save writes nothing", async () => {
   const store = fresh()
   await store.saveProject(project({ name: "Mix" }), [], 0)
@@ -83,6 +97,22 @@ test("ownership is single-writer and stale heartbeats can be replaced", async ()
   assert.equal((await store.owner("p1")).tabId, "tab-b")
   await store.release("p1", "tab-b")
   assert.equal(await store.owner("p1"), null)
+})
+
+test("a save from a tab that lost the claim is refused inside the transaction", async () => {
+  const store = fresh()
+  assert.equal(await store.claim("p1", "tab-a", 1000), true)
+  assert.equal((await store.saveDraft(project(), [], "tab-a")).ok, true)
+  // tab-b takes over once tab-a's heartbeat is stale.
+  assert.equal(await store.claim("p1", "tab-b", Date.now() + 20000), true)
+  const foreignDraft = await store.saveDraft(project(), [], "tab-a")
+  assert.equal(foreignDraft.ok, false)
+  assert.equal(foreignDraft.reason, "conflict")
+  const foreignSave = await store.saveProject(project(), [], 1, "tab-a")
+  assert.equal(foreignSave.ok, false)
+  assert.equal(foreignSave.reason, "conflict")
+  const owned = await store.saveDraft(project(), [], "tab-b")
+  assert.equal(owned.ok, true)
 })
 
 test("deleting a project removes only unreferenced source blobs", async () => {

@@ -147,6 +147,8 @@ const AudioToText = lazy(() => import("./AudioToText"))
 // Explicit .tsx: "src/AudioEditor" is ambiguous with the "src/audioEditor" folder on
 // case-insensitive filesystems (Windows/macOS), where path resolution can pick the directory.
 const AudioEditor = lazy(() => import("./AudioEditor.tsx"))
+// Same .tsx reason: "src/MediaConverter" is ambiguous with "src/mediaConverter".
+const MediaConverter = lazy(() => import("./MediaConverter.tsx"))
 const AdminPanel = lazy(() => import("./AdminPanel"))
 const ProActivationModal = lazy(() => import("./ProActivationModal"))
 const ImageShowcaseViewer = lazy(() => import("./ImageShowcaseViewer"))
@@ -3400,6 +3402,24 @@ export default function App() {
               ) : (
                 <AudioEditor
                   key={`${page}-${stagingToken}`}
+                  initialFile={stagedFiles[0]}
+                  currentUser={currentUser}
+                />
+              )}
+            </Suspense>
+          ) : page === "video-to-audio" || page === "audio-to-video" ? (
+            <Suspense fallback={<RouteLoading />}>
+              {!canUseToolNow(page, currentUser) ? (
+                <ProActivationModal
+                  tool={tools.find((t) => t.id === page)!}
+                  currentUser={currentUser}
+                  onActivated={(upgraded) => setCurrentUser(upgraded)}
+                  onNavigate={navigate}
+                />
+              ) : (
+                <MediaConverter
+                  key={`${page}-${stagingToken}`}
+                  initialDirection={page === "audio-to-video" ? "audio" : "video"}
                   initialFile={stagedFiles[0]}
                   currentUser={currentUser}
                 />

@@ -173,3 +173,37 @@ test("gain and fades clamp without exceeding the clip", () => {
   const over = m.setFade(fades, "c1", "out", 0.9)
   assert.equal(near(over.clips[0].fadeOut, 0.1), true)
 })
+
+test("duplicate inserts a main copy immediately after its source", () => {
+  const state = { clips: [clip({ id: "a", duration: 2 }), clip({ id: "b", duration: 3 })] }
+  const dup = m.duplicateClip(state, "a", "a2")
+  assert.deepEqual(
+    Array.from(dup.clips.filter((c) => c.track === "main").map((c) => c.id)),
+    ["a", "a2", "b"],
+  )
+})
+
+test("duplicate places an overlay copy after the source, skipping taken spans", () => {
+  const free = {
+    clips: [
+      clip({ id: "o1", track: "overlay", start: 1, duration: 2 }),
+      clip({ id: "o2", track: "overlay", start: 5, duration: 1 }),
+    ],
+  }
+  assert.equal(m.duplicateClip(free, "o1", "o3").clips.find((c) => c.id === "o3").start, 3)
+  const busy = {
+    clips: [
+      clip({ id: "o1", track: "overlay", start: 1, duration: 2 }),
+      clip({ id: "o2", track: "overlay", start: 3, duration: 2 }),
+    ],
+  }
+  assert.equal(m.duplicateClip(busy, "o1", "o3").clips.find((c) => c.id === "o3").start, 5)
+  const full = { clips: Array.from({ length: 50 }, (_, i) => clip({ id: `m${i}` })) }
+  assert.equal(m.duplicateClip(full, "m0", "m50").clips.length, 50)
+})
+
+test("fades never go negative when the other fade fills the clip", () => {
+  const state = { clips: [clip({ duration: 1, fadeIn: 1, fadeOut: 1 })] }
+  assert.ok(m.setFade(state, "c1", "out", 2).clips[0].fadeOut >= 0)
+  assert.ok(m.setFade(state, "c1", "in", 2).clips[0].fadeIn >= 0)
+})

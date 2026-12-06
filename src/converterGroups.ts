@@ -41,6 +41,13 @@ export const CONVERTER_GROUPS: readonly ConverterGroup[] = [
       "Export PDF pages as JPG images, or combine JPG photos into a single PDF.",
     members: ["pdf-to-jpg", "jpg-to-pdf"],
   },
+  {
+    id: "video-audio",
+    label: "Video ↔ Audio",
+    description:
+      "Pull the audio out of a video, or turn an audio file into a shareable video, from one page.",
+    members: ["video-to-audio", "audio-to-video"],
+  },
 ]
 
 const GROUP_BY_MEMBER = new Map<string, ConverterGroup>()

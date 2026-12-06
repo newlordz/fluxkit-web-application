@@ -252,6 +252,31 @@ export function trimClip(state: ProjectState, clipId: string, edge: "start" | "e
   return replaceClip(state, clipId, next)
 }
 
+export function duplicateClip(state: ProjectState, clipId: string, newId: string): ProjectState {
+  const clip = state.clips.find((item) => item.id === clipId)
+  if (!clip) return state
+  const lane = state.clips.filter((item) => item.track === clip.track)
+  if (lane.length >= MAX_CLIPS_PER_LANE) return state
+  const copy: Clip = { ...clip, id: newId, name: `${clip.name} copy` }
+  if (clip.track === "main") {
+    const main = mainClips(state)
+    const at = main.findIndex((item) => item.id === clipId) + 1
+    const next = [...main]
+    next.splice(at, 0, { ...copy, start: 0 })
+    const overlay = state.clips.filter((item) => item.track === "overlay")
+    return { clips: [...next, ...overlay] }
+  }
+  let start = clip.start + clip.duration
+  for (let guard = 0; guard < MAX_CLIPS_PER_LANE; guard += 1) {
+    const clash = overlayClips(state).find(
+      (other) => start < other.start + other.duration && other.start < start + clip.duration,
+    )
+    if (!clash) break
+    start = clash.start + clash.duration
+  }
+  return { clips: [...state.clips, { ...copy, track: "overlay", start }] }
+}
+
 export function setGain(state: ProjectState, clipId: string, gain: number): ProjectState {
   const clip = state.clips.find((item) => item.id === clipId)
   if (!clip) return state
@@ -262,10 +287,10 @@ export function setFade(state: ProjectState, clipId: string, edge: "in" | "out",
   const clip = state.clips.find((item) => item.id === clipId)
   if (!clip) return state
   if (edge === "in") {
-    const fadeIn = clamp(seconds, 0, Math.min(clip.duration, 2, clip.duration - clip.fadeOut))
+    const fadeIn = clamp(seconds, 0, Math.max(0, Math.min(clip.duration, 2, clip.duration - clip.fadeOut)))
     return replaceClip(state, clipId, { ...clip, fadeIn })
   }
-  const fadeOut = clamp(seconds, 0, Math.min(clip.duration, 2, clip.duration - clip.fadeIn))
+  const fadeOut = clamp(seconds, 0, Math.max(0, Math.min(clip.duration, 2, clip.duration - clip.fadeIn)))
   return replaceClip(state, clipId, { ...clip, fadeOut })
 }
 

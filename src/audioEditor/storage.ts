@@ -85,11 +85,16 @@ export function createProjectStore(factory: IDBFactory, dbName = "masterfilepro-
     return opened
   }
 
-  async function write(project: StoredProject, blobs: SourceBlob[], expected?: number): Promise<SaveResult> {
+  async function write(
+    project: StoredProject,
+    blobs: SourceBlob[],
+    expected?: number,
+    writer?: string,
+  ): Promise<SaveResult> {
     try {
       const db = await openDb()
       return await new Promise<SaveResult>((resolve) => {
-        const txn = db.transaction(["projects", "sources"], "readwrite")
+        const txn = db.transaction(writer ? ["projects", "sources", "owners"] : ["projects", "sources"], "readwrite")
         const projects = txn.objectStore("projects")
         const sources = txn.objectStore("sources")
         let result: SaveResult | undefined
@@ -106,15 +111,41 @@ export function createProjectStore(factory: IDBFactory, dbName = "masterfilepro-
           resolve(result && !result.ok ? result : toSaveFailure(txn.error))
         txn.onerror = failWrite
         txn.onabort = failWrite
-        if (expected === undefined) {
-          // A draft must not lower the stored revision, or a later explicit save from the same
-          // stale snapshot could pass the guard and overwrite newer content.
+        const commitRevision = () => {
+          if (expected === undefined) {
+            // A draft must not lower the stored revision, and a snapshot that is already behind
+            // storage must not replace newer content: that is the shape of a stale tab writing
+            // after another tab saved. Report it so the caller can demote instead of overwriting.
+            const get = projects.get(project.id)
+            get.onsuccess = () => {
+              const current = get.result as StoredProject | undefined
+              if (current && project.revision < current.revision) {
+                result = { ok: false, reason: "conflict", latest: current }
+                return
+              }
+              putAll({
+                ...project,
+                revision: Math.max(project.revision, current?.revision ?? 0),
+                updatedAt: Date.now(),
+              })
+            }
+            get.onerror = () => {
+              result = toSaveFailure(get.error)
+              try { txn.abort() } catch { /* already closed */ }
+            }
+            return
+          }
           const get = projects.get(project.id)
           get.onsuccess = () => {
             const current = get.result as StoredProject | undefined
+            if (current && current.revision !== expected) {
+              result = { ok: false, reason: "conflict", latest: current }
+              return
+            }
             putAll({
               ...project,
-              revision: Math.max(project.revision, current?.revision ?? 0),
+              kind: "saved",
+              revision: (current?.revision ?? 0) + 1,
               updatedAt: Date.now(),
             })
           }
@@ -122,24 +153,27 @@ export function createProjectStore(factory: IDBFactory, dbName = "masterfilepro-
             result = toSaveFailure(get.error)
             try { txn.abort() } catch { /* already closed */ }
           }
+        }
+        if (!writer) {
+          commitRevision()
           return
         }
-        const get = projects.get(project.id)
-        get.onsuccess = () => {
-          const current = get.result as StoredProject | undefined
-          if (current && current.revision !== expected) {
-            result = { ok: false, reason: "conflict", latest: current }
+        // The owner row the caller read before queueing this write can be stale by the time it
+        // lands, so re-check it inside the same transaction and keep a self-owned row fresh.
+        const owners = txn.objectStore("owners")
+        const getOwner = owners.get(project.id)
+        getOwner.onsuccess = () => {
+          const now = Date.now()
+          const owner = getOwner.result as ProjectOwner | undefined
+          if (owner && owner.tabId !== writer && now - owner.heartbeatAt < OWNER_STALE_MS) {
+            result = { ok: false, reason: "conflict" }
             return
           }
-          putAll({
-            ...project,
-            kind: "saved",
-            revision: (current?.revision ?? 0) + 1,
-            updatedAt: Date.now(),
-          })
+          if (owner?.tabId === writer) owners.put({ projectId: project.id, tabId: writer, heartbeatAt: now })
+          commitRevision()
         }
-        get.onerror = () => {
-          result = toSaveFailure(get.error)
+        getOwner.onerror = () => {
+          result = toSaveFailure(getOwner.error)
           try { txn.abort() } catch { /* already closed */ }
         }
       })
@@ -149,9 +183,10 @@ export function createProjectStore(factory: IDBFactory, dbName = "masterfilepro-
   }
 
   return {
-    saveDraft: (project: StoredProject, blobs: SourceBlob[] = []) => write(project, blobs),
-    saveProject: (project: StoredProject, blobs: SourceBlob[], expectedRevision: number) =>
-      write(project, blobs, expectedRevision),
+    saveDraft: (project: StoredProject, blobs: SourceBlob[] = [], writer?: string) =>
+      write(project, blobs, undefined, writer),
+    saveProject: (project: StoredProject, blobs: SourceBlob[], expectedRevision: number, writer?: string) =>
+      write(project, blobs, expectedRevision, writer),
 
     async load(id: string): Promise<StoredProject | null> {
       const db = await openDb()
@@ -231,7 +266,11 @@ export function createProjectStore(factory: IDBFactory, dbName = "masterfilepro-
         const current = get.result as ProjectOwner | undefined
         if (current?.tabId === tabId) owners.put({ projectId, tabId, heartbeatAt: now })
       }
-      await new Promise<void>((resolve) => { txn.oncomplete = () => resolve() })
+      await new Promise<void>((resolve) => {
+        txn.oncomplete = () => resolve()
+        // An aborted read (e.g. closing the tab) otherwise leaves this promise pending forever.
+        txn.onabort = () => resolve()
+      })
     },
 
     async owner(projectId: string): Promise<ProjectOwner | null> {
@@ -247,7 +286,10 @@ export function createProjectStore(factory: IDBFactory, dbName = "masterfilepro-
       get.onsuccess = () => {
         if ((get.result as ProjectOwner | undefined)?.tabId === tabId) owners.delete(projectId)
       }
-      await new Promise<void>((resolve) => { txn.oncomplete = () => resolve() })
+      await new Promise<void>((resolve) => {
+        txn.oncomplete = () => resolve()
+        txn.onabort = () => resolve()
+      })
     },
 
     async estimate(): Promise<{ usage: number; quota: number } | null> {

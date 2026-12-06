@@ -116,6 +116,45 @@ export async function loadSignDraft(): Promise<SavedSignDraft | null> {
   })
 }
 
+export interface AccountDraftSummary {
+  savedAt: number
+}
+
+// Session storage empties when the tab closes, so a draft saved while signed in
+// no longer matches this page load's scope. Report that it exists (without its
+// contents or file name) so the visitor can sign back in to open it.
+export async function findAccountDraftOutsideScope(): Promise<AccountDraftSummary | null> {
+  const key = currentScope()
+  const db = await openDraftDatabase()
+  if (!db) return null
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, "readonly")
+      const request = tx.objectStore(STORE_NAME).getAll()
+      request.onsuccess = () => {
+        const records = (request.result || []) as StoredSignDraft[]
+        const others = records.filter(
+          (record) =>
+            record &&
+            typeof record.key === "string" &&
+            record.key !== key &&
+            record.key.startsWith("user:") &&
+            record.version === RECORD_VERSION &&
+            typeof record.savedAt === "number" &&
+            record.bytes instanceof Uint8Array &&
+            record.bytes.length > 0,
+        )
+        if (!others.length) return resolve(null)
+        others.sort((a, b) => b.savedAt - a.savedAt)
+        resolve({ savedAt: others[0].savedAt })
+      }
+      request.onerror = () => resolve(null)
+    } catch {
+      resolve(null)
+    }
+  })
+}
+
 export async function clearSignDraft(): Promise<void> {
   const key = currentScope()
   const db = await openDraftDatabase()

@@ -19,7 +19,8 @@ import {
   X,
 } from "lucide-react"
 import { cachedSigningLinks, rememberSigningLinks } from "./esignLinkCache"
-import { clearSignDraft, loadSignDraft, saveSignDraft } from "./esignDraftStore"
+import { dismissSigningRequest, getDismissedRequestIds } from "./esignDismissed"
+import { clearSignDraft, findAccountDraftOutsideScope, loadSignDraft, saveSignDraft } from "./esignDraftStore"
 import {
   cancelSigningRequest,
   downloadSignedDocument,
@@ -229,6 +230,9 @@ export default function SignStudio({ onComplete, initialFile, signedIn = false, 
   const [requestsBusy, setRequestsBusy] = useState(false)
   const [requestsError, setRequestsError] = useState("")
   const [restoredDraft, setRestoredDraft] = useState(false)
+  const [dismissedIds, setDismissedIds] = useState<string[]>(() => getDismissedRequestIds())
+  const [accountDraft, setAccountDraft] = useState<{ savedAt: number } | null>(null)
+  const [showRemoved, setShowRemoved] = useState(false)
   const pickedFileRef = useRef(false)
 
   function bytesToBase64(data: Uint8Array): string {
@@ -380,7 +384,12 @@ export default function SignStudio({ onComplete, initialFile, signedIn = false, 
     let cancelled = false
     void (async () => {
       const draft = await loadSignDraft()
-      if (cancelled || !draft || pickedFileRef.current) return
+      if (cancelled || pickedFileRef.current) return
+      if (!draft) {
+        const accountDraft = await findAccountDraftOutsideScope()
+        if (!cancelled && !pickedFileRef.current) setAccountDraft(accountDraft)
+        return
+      }
       setLoading(true)
       const placements = draft.placements.filter((field) =>
         draft.signers.some((signer) => signer.id === field.signerId),
@@ -839,6 +848,11 @@ export default function SignStudio({ onComplete, initialFile, signedIn = false, 
     setActiveSignerId("")
   }
 
+  const visibleRequests = showRemoved
+    ? requests
+    : requests.filter((request) => !dismissedIds.includes(request.id))
+  const removedRequestCount = requests.filter((request) => dismissedIds.includes(request.id)).length
+
   return (
     <div className="ss-shell">
       <div className="ss-top">
@@ -854,7 +868,7 @@ export default function SignStudio({ onComplete, initialFile, signedIn = false, 
           <div className="ss-top-actions">
             {signedIn && (
               <button type="button" className="text-button" onClick={toggleRequests}>
-                <ClipboardList size={14} /> Sent documents{requests.length ? ` (${requests.length})` : ""}
+                <ClipboardList size={14} /> Sent documents{visibleRequests.length ? ` (${visibleRequests.length})` : ""}
               </button>
             )}
             <button type="button" className="text-button" onClick={reset}>
@@ -866,7 +880,7 @@ export default function SignStudio({ onComplete, initialFile, signedIn = false, 
 
       {!file && signedIn && (
         <button type="button" className="text-button ss-sent-toggle" onClick={toggleRequests}>
-          <ClipboardList size={14} /> Sent documents{requests.length ? ` (${requests.length})` : ""}
+          <ClipboardList size={14} /> Sent documents{visibleRequests.length ? ` (${visibleRequests.length})` : ""}
         </button>
       )}
 
@@ -884,8 +898,11 @@ export default function SignStudio({ onComplete, initialFile, signedIn = false, 
             </p>
           )}
           {!requests.length && <p className="ss-hint">Nothing sent yet. Place fields, then choose Send for signature.</p>}
+          {requests.length > 0 && !visibleRequests.length && (
+            <p className="ss-hint">Every sent document is removed from this list.</p>
+          )}
           <ul className="ss-request-list">
-            {requests.map((request) => {
+            {visibleRequests.map((request) => {
               const signed = request.signers.filter((signer) => signer.status === "signed").length
               const savedLinks = request.status === "awaiting" ? cachedSigningLinks(request.id) : []
               return (
@@ -903,17 +920,27 @@ export default function SignStudio({ onComplete, initialFile, signedIn = false, 
                     </small>
                   </span>
                   {request.status === "completed" ? (
-                    <button
-                      type="button"
-                      className="ss-btn"
-                      onClick={() =>
-                        void downloadSignedDocument(request.id, request.document_name).catch((err) =>
-                          setError(err instanceof Error ? err.message : "The signed file is not ready."),
-                        )
-                      }
-                    >
-                      <Download size={14} /> Signed PDF
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="ss-btn"
+                        onClick={() =>
+                          void downloadSignedDocument(request.id, request.document_name).catch((err) =>
+                            setError(err instanceof Error ? err.message : "The signed file is not ready."),
+                          )
+                        }
+                      >
+                        <Download size={14} /> Signed PDF
+                      </button>
+                      <button
+                        type="button"
+                        className="text-button"
+                        aria-label={`Remove ${request.document_name} from this list`}
+                        onClick={() => setDismissedIds(dismissSigningRequest(request.id))}
+                      >
+                        <Trash2 size={13} /> Remove
+                      </button>
+                    </>
                   ) : request.status === "awaiting" ? (
                     <>
                       {signed === request.signers.length && (
@@ -941,6 +968,15 @@ export default function SignStudio({ onComplete, initialFile, signedIn = false, 
                         <X size={13} /> Cancel
                       </button>
                     </>
+                  ) : request.status === "cancelled" ? (
+                    <button
+                      type="button"
+                      className="text-button"
+                      aria-label={`Remove ${request.document_name} from this list`}
+                      onClick={() => setDismissedIds(dismissSigningRequest(request.id))}
+                    >
+                      <Trash2 size={13} /> Remove
+                    </button>
                   ) : null}
                   {savedLinks.length > 0 && (
                     <div className="ss-saved-links">
@@ -968,6 +1004,30 @@ export default function SignStudio({ onComplete, initialFile, signedIn = false, 
               )
             })}
           </ul>
+          {removedRequestCount > 0 && (
+            <button type="button" className="text-button" onClick={() => setShowRemoved((value) => !value)}>
+              {showRemoved ? "Hide removed" : `Show removed (${removedRequestCount})`}
+            </button>
+          )}
+        </section>
+      )}
+
+      {!file && accountDraft && (
+        <section className="ss-panel">
+          <h3>
+            <ShieldCheck size={16} /> Saved draft on this device
+          </h3>
+          <p className="ss-hint">
+            A signing draft saved on {new Date(accountDraft.savedAt).toLocaleDateString()} belongs to a signed-in
+            account. Sign in with that account to open it — drafts stay with the account that saved them.
+          </p>
+          {!signedIn && navigate && (
+            <div className="ss-actions">
+              <button type="button" className="primary" onClick={() => navigate("sign-in")}>
+                Sign in to open the draft
+              </button>
+            </div>
+          )}
         </section>
       )}
 
@@ -1007,7 +1067,7 @@ export default function SignStudio({ onComplete, initialFile, signedIn = false, 
             ))}
           </div>
 
-          {error && (
+          {error && step !== 1 && (
             <p className="error" role="alert">
               {error}
             </p>
@@ -1236,6 +1296,11 @@ export default function SignStudio({ onComplete, initialFile, signedIn = false, 
                   </div>
                 ))}
               </div>
+              {error && (
+                <p className="error" role="alert">
+                  {error}
+                </p>
+              )}
               <div className="ss-actions">
                 <button type="button" className="text-button" onClick={() => setStep(0)}>
                   Back
@@ -1303,6 +1368,18 @@ export default function SignStudio({ onComplete, initialFile, signedIn = false, 
                         )
                       })}
                     </ul>
+                  )}
+                  {sentLinks && (
+                    <>
+                      <p className="ss-hint">
+                        Track it in Sent documents — the signed PDF is there once everyone has signed.
+                      </p>
+                      <div className="ss-actions">
+                        <button type="button" className="ss-btn" onClick={() => setSentLinks(null)}>
+                          <Send size={14} /> New signing request
+                        </button>
+                      </div>
+                    </>
                   )}
                 </div>
               )}
