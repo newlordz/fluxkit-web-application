@@ -56,7 +56,10 @@ const MAX_DECODED_SECONDS = 10 * 60
 const PX_PER_SECOND = 40
 const HANDOFF_KEY = "masterfilepro-audio-handoff"
 const LAST_KEY = "masterfilepro-audio-last"
-const TAB_KEY = "masterfilepro-audio-tab"
+// The writer id lives in window.name: it survives a refresh but, unlike sessionStorage,
+// is not copied into window.open popups. A copied id made the full-screen tab think it
+// was the same writer as the original, so neither side ever demoted the other.
+const TAB_NAME_PREFIX = "masterfilepro-audio-tab:"
 const CHANNEL_NAME = "masterfilepro-audio"
 
 type DragState = { id: string; startX: number; startY: number; origin: number; track: TrackId }
@@ -137,11 +140,10 @@ export default function AudioEditor({
   latestRef.current = { projectId, projectName, state, sources, revision, exportFormat, exportBitrate }
 
   const tabId = useMemo(() => {
-    if (typeof sessionStorage === "undefined") return newId()
-    const existing = sessionStorage.getItem(TAB_KEY)
-    if (existing) return existing
+    if (typeof window === "undefined") return newId()
+    if (window.name.startsWith(TAB_NAME_PREFIX)) return window.name.slice(TAB_NAME_PREFIX.length)
     const created = newId()
-    sessionStorage.setItem(TAB_KEY, created)
+    window.name = `${TAB_NAME_PREFIX}${created}`
     return created
   }, [])
   tabIdRef.current = tabId
@@ -209,6 +211,8 @@ export default function AudioEditor({
   async function writeDraft() {
     const store = storeRef.current
     if (!store || readOnly || stoppedRef.current) return
+    // A blank editor (first visit, nothing added) must not plant an empty draft in the library.
+    if (latestRef.current.state.clips.length === 0 && latestRef.current.sources.size === 0) return
     // A throttled background tab can keep autosaving after another tab took the project over,
     // which would write this stale snapshot over the new owner's edits.
     const id = latestRef.current.projectId
@@ -222,6 +226,8 @@ export default function AudioEditor({
     setSaveStatus("saving")
     const result = await store.saveDraft(record("draft"), sourceBlobs())
     if (result.ok) {
+      // Record the draft as last-opened so a refresh resumes it instead of a blank editor.
+      localStorage.setItem(LAST_KEY, id)
       noteSaved("Saved just now")
       setSummaries(await store.list())
       channelRef.current?.postMessage({ type: "saved", projectId: latestRef.current.projectId })
