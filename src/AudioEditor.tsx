@@ -208,6 +208,16 @@ export default function AudioEditor({
   async function writeDraft() {
     const store = storeRef.current
     if (!store || readOnly || stoppedRef.current) return
+    // A throttled background tab can keep autosaving after another tab took the project over,
+    // which would write this stale snapshot over the new owner's edits.
+    const id = latestRef.current.projectId
+    const owner = await store.owner(id)
+    if (owner && owner.tabId !== tabIdRef.current) {
+      setReadOnly(true)
+      setSaveNote("Editing continues in the other tab.")
+      channelRef.current?.postMessage({ type: "claim", projectId: id, tabId: owner.tabId })
+      return
+    }
     setSaveStatus("saving")
     const result = await store.saveDraft(record("draft"), sourceBlobs())
     if (result.ok) {
@@ -259,22 +269,27 @@ export default function AudioEditor({
     // The editor adopts the copy's name, or the draft autosave that follows would write the
     // old name back over it and leave two identically named projects in the library.
     const name = `${projectName || defaultName()} copy`
-    setProjectId(fresh)
-    setProjectName(name)
-    setRevision(0)
-    createdAtRef.current = Date.now()
-    latestRef.current = { ...latestRef.current, projectId: fresh, projectName: name, revision: 0 }
     const result = await store.saveProject(
       { ...record("saved"), id: fresh, name, revision: 0 },
       sourceBlobs(),
       0,
     )
     if (result.ok) {
+      // Repoint only once the copy exists, so a failed write leaves the editor on the original.
+      setProjectId(fresh)
+      setProjectName(name)
       setRevision(result.revision)
-      latestRef.current = { ...latestRef.current, revision: result.revision }
+      createdAtRef.current = Date.now()
+      latestRef.current = {
+        ...latestRef.current,
+        projectId: fresh,
+        projectName: name,
+        revision: result.revision,
+      }
       localStorage.setItem(LAST_KEY, fresh)
       noteSaved("Saved as a copy")
       setSummaries(await store.list())
+      channelRef.current?.postMessage({ type: "saved", projectId: fresh })
     } else {
       setSaveStatus(result.reason === "quota" ? "error" : "memory")
       setSaveNote("Couldn't save a copy. Export your mix before closing the tab.")
@@ -654,10 +669,25 @@ export default function AudioEditor({
   }, [projectId])
 
   // Keep the ownership fresh; a tab that stops heartbeating loses the project after 15 s.
+  // Checked before each beat: a tab that lost ownership must stop editing instead of refreshing.
   useEffect(() => {
     if (!projectId) return
+    let demoted = false
     const interval = window.setInterval(() => {
-      void storeRef.current?.heartbeat(projectId, tabIdRef.current)
+      void (async () => {
+        const store = storeRef.current
+        if (!store || demoted) return
+        const owner = await store.owner(projectId)
+        if (owner && owner.tabId !== tabIdRef.current) {
+          demoted = true
+          window.clearInterval(interval)
+          setReadOnly(true)
+          setSaveNote("Editing continues in the other tab.")
+          return
+        }
+        if (demoted) return
+        await store.heartbeat(projectId, tabIdRef.current)
+      })()
     }, 5000)
     return () => window.clearInterval(interval)
   }, [projectId])
@@ -719,14 +749,16 @@ export default function AudioEditor({
     localStorage.setItem(LAST_KEY, id)
     const opened = window.open(`${location.origin}${location.pathname}#audio-editor`, "_blank")
     if (!opened) {
-      stoppedRef.current = false
-      setReadOnly(false)
-      setSaveNote("Allow pop-ups for this site, then try again.")
-      // The autosave effect will not re-run because its deps did not change, so restore the
-      // debounce that this function cleared or autosave stays dead until the next edit.
-      autosaveTimer.current = window.setTimeout(() => {
-        void writeDraft()
-      }, 1500)
+      // release() already ran, so either re-claim or stay read-only: never two editable editors.
+      localStorage.removeItem(HANDOFF_KEY)
+      const allowed = store ? await store.claim(id, tabIdRef.current) : false
+      if (allowed) {
+        stoppedRef.current = false
+        setReadOnly(false)
+        setSaveNote("Allow pop-ups for this site, then try again.")
+      } else {
+        setSaveNote("Editing continues in the other tab.")
+      }
       return
     }
     setSaveNote("Editing continues in the other tab.")
