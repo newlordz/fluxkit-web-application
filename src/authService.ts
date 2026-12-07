@@ -1,17 +1,23 @@
 import {
   authHeaders,
+  deviceHeaders,
+  DeviceLimitError,
   getSessionToken,
   serverConfirmPasswordReset,
   serverChangePassword,
+  serverListDevices,
+  serverRemoveDevice,
   serverRequestPasswordReset,
   serverResetPassword,
   serverSignIn,
   serverSignOut,
+  serverSignOutAll,
   serverSignUp,
   serverResendVerification,
   serverVerifyEmail,
   setSessionToken,
   verifySession,
+  type LoginDeviceSummary,
   type ServerSession,
 } from "./sessionService"
 import { clearLegacyAuthStorage, clearLegacyProviderSecrets } from "./securityStorage"
@@ -648,7 +654,7 @@ export async function reconcileSessionWithServer(): Promise<"signed-in" | "signe
   return check.state === "expired" ? "signed-out" : "unavailable"
 }
 
-async function localSignIn(values: SignInValues): Promise<UserAccount> {
+async function localSignIn(values: SignInValues, removeDeviceId?: string): Promise<UserAccount> {
   const cleanEmail = (values.email || "").trim().toLowerCase()
 
   const password = values.password || ""
@@ -657,7 +663,7 @@ async function localSignIn(values: SignInValues): Promise<UserAccount> {
     throw new Error("Email and password are required.")
   }
 
-  const session = await serverSignIn(cleanEmail, password)
+  const session = await serverSignIn(cleanEmail, password, removeDeviceId)
 
   if (!session) {
     throw new Error("Invalid email or password, or sign-in is temporarily unavailable.")
@@ -691,6 +697,36 @@ export function signIn(values: SignInValues): Promise<UserAccount> {
 
   return localSignIn(values)
 }
+
+/** Completes a Pro sign-in on a new machine by replacing the chosen device. */
+export function signInReplacingDevice(
+  values: SignInValues & { removeDeviceId: string },
+): Promise<UserAccount> {
+  assertConnected(values?.email)
+  return localSignIn(values, values.removeDeviceId)
+}
+
+export async function listDevices(): Promise<{
+  devices: LoginDeviceSummary[]
+  pro: boolean
+  limit: number
+} | null> {
+  const result = await serverListDevices()
+  if (!result?.ok) return null
+  return {
+    devices: result.devices || [],
+    pro: result.pro === true,
+    limit: result.limit || 2,
+  }
+}
+
+export async function removeDevice(deviceId: string): Promise<{ ok: boolean; error?: string }> {
+  const result = await serverRemoveDevice(deviceId)
+  return result || { ok: false, error: "Device management is unavailable. Please try again." }
+}
+
+export { DeviceLimitError }
+export type { LoginDeviceSummary }
 
 export function signUp(values: SignUpValues): Promise<UserAccount> {
   assertConnected(values?.email)
@@ -846,15 +882,15 @@ export async function completeForcedPasswordReset(
 
 // --- Client Google / Gmail Authentication & Account Management ---
 
-export async function signInWithGoogle(accessToken: string): Promise<UserAccount> {
+export async function signInWithGoogle(accessToken: string, removeDeviceId?: string): Promise<UserAccount> {
   if (!accessToken.trim()) throw new Error("Google sign-in did not return an access token.")
 
   let response: Response
   try {
     response = await fetch("/api/auth/google", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ accessToken }),
+      headers: { "Content-Type": "application/json", ...deviceHeaders() },
+      body: JSON.stringify({ accessToken, ...(removeDeviceId ? { removeDeviceId } : {}) }),
     })
   } catch {
     throw new Error("Google sign-in is unavailable. Please try again or use email sign-in.")
@@ -862,6 +898,7 @@ export async function signInWithGoogle(accessToken: string): Promise<UserAccount
 
   const data = await response.json().catch(() => null)
   if (!response.ok || !data?.ok || !data?.token || !data?.user) {
+    if (data?.code === "device_limit") throw new DeviceLimitError(data.devices || [], data.error)
     throw new Error(data?.error || "Google sign-in could not be verified.")
   }
 
@@ -894,6 +931,14 @@ export function signOut(): void {
   void serverSignOut()
   clearCurrentUser()
   clearLegacyProviderSecrets()
+}
+
+/** Signs out every device. Returns false when the server could not be reached. */
+export async function signOutEverywhere(): Promise<boolean> {
+  const ok = await serverSignOutAll()
+  clearCurrentUser()
+  clearLegacyProviderSecrets()
+  return ok
 }
 
 export function onAuthStateChanged(

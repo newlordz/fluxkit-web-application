@@ -1,8 +1,9 @@
 import type { IncomingMessage, ServerResponse } from "node:http"
 import crypto from "node:crypto"
 import { cors, json, queryAuthoritative, readBody } from "../_lib/db.ts"
-import { createSession, findUserByEmail } from "../_lib/auth.ts"
+import { createSession, enforceLoginDevice, findUserByEmail, loginDeviceInfo } from "../_lib/auth.ts"
 import { serializeEntitlements } from "../_lib/entitlements.ts"
+import { sendLoginAlertEmail } from "../_lib/mail.ts"
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   cors(req, res)
@@ -12,6 +13,10 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   try {
     const body = await readBody(req, 16 * 1024)
     const accessToken = typeof body?.accessToken === "string" ? body.accessToken.trim() : ""
+    const removeDeviceId =
+      typeof body?.removeDeviceId === "string" && /^[0-9a-fA-F-]{16,64}$/.test(body.removeDeviceId.trim())
+        ? body.removeDeviceId.trim()
+        : undefined
     if (!accessToken) return json(res, 400, { ok: false, error: "Google access token is required" })
 
     const expectedClientId = process.env.GOOGLE_CLIENT_ID?.trim()
@@ -46,8 +51,10 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     } catch {}
     if (profile?.sub !== googleSub) profile = null
 
+    let created = false
     let user = await findUserByEmail(email)
     if (!user) {
+      created = true
       const id = `usr_${Date.now().toString(36)}_${crypto.randomBytes(8).toString("hex")}`
       const name = typeof profile?.name === "string" ? profile.name.trim().slice(0, 120) : ""
       const avatar =
@@ -84,8 +91,36 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       )
     }
 
+    // Pro accounts are capped at two recognised devices, on Google sign-in too.
+    let deviceInfo: ReturnType<typeof loginDeviceInfo> | null = null
+    let newDevice = false
+    try {
+      deviceInfo = loginDeviceInfo(req)
+      const decision = await enforceLoginDevice(user, deviceInfo, removeDeviceId)
+      if (!decision.allowed) {
+        return json(res, 409, {
+          ok: false,
+          code: "device_limit",
+          error:
+            "This account is signed in on the maximum of two devices for Pro. Choose a device to replace, or cancel.",
+          devices: decision.devices,
+        })
+      }
+      newDevice = decision.isNew
+    } catch {}
+
     await queryAuthoritative(`update users set last_login_at = now() where id = $1`, [user.id])
-    const { token, expiresAt } = await createSession(user.id)
+    const { token, expiresAt } = await createSession(user.id, deviceInfo?.hash)
+
+    // A brand-new account has no history to alert about; every later sign-in
+    // from an unseen device notifies the owner. Failure here stays silent.
+    if (newDevice && !created) {
+      void sendLoginAlertEmail(user.email, {
+        ip: deviceInfo?.ip || "Unknown address",
+        device: deviceInfo?.label || deviceInfo?.device || "",
+        when: new Date(),
+      })
+    }
 
     return json(res, 200, {
       ok: true,

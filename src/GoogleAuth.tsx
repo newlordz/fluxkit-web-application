@@ -1,6 +1,12 @@
 import { useState } from "react"
 import { AlertCircle, CheckCircle2, LoaderCircle } from "lucide-react"
-import { getGoogleClientId, signInWithGoogle, type UserAccount } from "./authService"
+import {
+  DeviceLimitError,
+  getGoogleClientId,
+  signInWithGoogle,
+  type LoginDeviceSummary,
+  type UserAccount,
+} from "./authService"
 
 export function GoogleIcon({ size = 18 }: { size?: number }) {
   return (
@@ -31,6 +37,16 @@ export function GoogleIcon({ size = 18 }: { size?: number }) {
   )
 }
 
+function lastSeenLabel(iso: string): string {
+  const time = Date.parse(iso)
+  if (!Number.isFinite(time)) return "recently"
+  const days = Math.floor((Date.now() - time) / 86_400_000)
+  if (days <= 0) return "today"
+  if (days === 1) return "yesterday"
+  if (days < 30) return `${days} days ago`
+  return "over a month ago"
+}
+
 interface GoogleAuthProps {
   onSuccess: (user: UserAccount) => void
   isSignUp?: boolean
@@ -39,6 +55,15 @@ interface GoogleAuthProps {
 export default function GoogleAuth({ onSuccess, isSignUp = false }: GoogleAuthProps) {
   const [status, setStatus] = useState<"idle" | "loading" | "success" | "error">("idle")
   const [errorMessage, setErrorMessage] = useState("")
+  const [limitDevices, setLimitDevices] = useState<LoginDeviceSummary[] | null>(null)
+  const [pendingToken, setPendingToken] = useState("")
+  const [replacing, setReplacing] = useState("")
+
+  const finish = (user: UserAccount) => {
+    setStatus("success")
+    setLimitDevices(null)
+    setTimeout(() => onSuccess(user), 300)
+  }
 
   const launchOAuth = () => {
     const clientId = getGoogleClientId()
@@ -50,6 +75,7 @@ export default function GoogleAuth({ onSuccess, isSignUp = false }: GoogleAuthPr
 
     setStatus("loading")
     setErrorMessage("")
+    setLimitDevices(null)
     try {
       const tokenClient = window.google.accounts.oauth2.initTokenClient({
         client_id: clientId,
@@ -62,9 +88,14 @@ export default function GoogleAuth({ onSuccess, isSignUp = false }: GoogleAuthPr
           }
           try {
             const user = await signInWithGoogle(tokenResponse.access_token)
-            setStatus("success")
-            setTimeout(() => onSuccess(user), 300)
+            finish(user)
           } catch (error: any) {
+            if (error instanceof DeviceLimitError) {
+              setStatus("idle")
+              setPendingToken(tokenResponse.access_token)
+              setLimitDevices(error.devices)
+              return
+            }
             setStatus("error")
             setErrorMessage(error?.message || "Google sign-in could not be verified.")
           }
@@ -81,23 +112,103 @@ export default function GoogleAuth({ onSuccess, isSignUp = false }: GoogleAuthPr
     }
   }
 
+  const replaceDevice = async (device: LoginDeviceSummary) => {
+    if (!pendingToken) return
+    setReplacing(device.id)
+    setErrorMessage("")
+    try {
+      finish(await signInWithGoogle(pendingToken, device.id))
+    } catch (error: any) {
+      if (error instanceof DeviceLimitError) {
+        setLimitDevices(error.devices)
+      } else {
+        setStatus("error")
+        setErrorMessage(error?.message || "Google sign-in could not be completed.")
+      }
+    } finally {
+      setReplacing("")
+    }
+  }
+
   return (
     <div className="google-auth-wrapper">
-      <button
-        type="button"
-        className="google-direct-btn"
-        onClick={launchOAuth}
-        disabled={status === "loading"}
-      >
-        <GoogleIcon size={20} />
-        <span>
-          {status === "loading"
-            ? "Connecting to Google…"
-            : isSignUp
-              ? "Sign up with Google"
-              : "Continue with Google"}
-        </span>
-      </button>
+      {limitDevices ? (
+        <div
+          role="alert"
+          style={{
+            border: "1px solid var(--border)",
+            background: "var(--surface)",
+            borderRadius: "12px",
+            padding: "14px",
+            textAlign: "left",
+          }}
+        >
+          <strong style={{ display: "block", fontSize: "14px" }}>
+            You&apos;re signed in on 2 devices
+          </strong>
+          <p style={{ margin: "4px 0 12px", fontSize: "12px", color: "var(--muted)" }}>
+            Pro keeps two devices signed in. Choose one to replace with this
+            machine, or cancel.
+          </p>
+          <div style={{ display: "grid", gap: "8px" }}>
+            {limitDevices.map((device) => (
+              <button
+                key={device.id}
+                type="button"
+                className="secondary"
+                disabled={!!replacing}
+                onClick={() => replaceDevice(device)}
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: "10px",
+                  padding: "10px 12px",
+                  textAlign: "left",
+                }}
+              >
+                <span>
+                  <strong style={{ display: "block", fontSize: "13px" }}>{device.label}</strong>
+                  <span style={{ fontSize: "11px", color: "var(--muted)" }}>
+                    Last used {lastSeenLabel(device.lastSeenAt)}
+                  </span>
+                </span>
+                <span style={{ fontSize: "12px", color: "var(--accent-text)" }}>
+                  {replacing === device.id ? "Removing…" : "Use this instead"}
+                </span>
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="text-button"
+            disabled={!!replacing}
+            onClick={() => {
+              setLimitDevices(null)
+              setPendingToken("")
+            }}
+            style={{ marginTop: "10px" }}
+          >
+            Cancel
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          className="google-direct-btn"
+          onClick={launchOAuth}
+          disabled={status === "loading"}
+        >
+          <GoogleIcon size={20} />
+          <span>
+            {status === "loading"
+              ? "Connecting to Google…"
+              : isSignUp
+                ? "Sign up with Google"
+                : "Continue with Google"}
+          </span>
+        </button>
+      )}
 
       {status === "loading" && (
         <div className="google-status-banner">

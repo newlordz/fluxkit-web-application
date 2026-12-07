@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http"
 import { cors, json, readBody } from "../_lib/db.ts"
 import { authenticatePassword } from "../_lib/auth.ts"
 import { serializeEntitlements } from "../_lib/entitlements.ts"
+import { sendLoginAlertEmail } from "../_lib/mail.ts"
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   cors(req, res)
@@ -12,12 +13,25 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     const body = await readBody(req, 16 * 1024)
     const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : ""
     const password = typeof body?.password === "string" ? body.password : ""
+    const removeDeviceId =
+      typeof body?.removeDeviceId === "string" && /^[0-9a-fA-F-]{16,64}$/.test(body.removeDeviceId.trim())
+        ? body.removeDeviceId.trim()
+        : undefined
     if (!email || !password) return json(res, 400, { ok: false, error: "Email and password are required" })
     if (email.length > 254 || password.length > 1024) {
       return json(res, 400, { ok: false, error: "Invalid email or password" })
     }
 
-    const result = await authenticatePassword(email, password)
+    const result = await authenticatePassword(email, password, req, { removeDeviceId })
+    if (result.status === "device_limit") {
+      return json(res, 409, {
+        ok: false,
+        code: "device_limit",
+        error:
+          "This account is signed in on the maximum of two devices for Pro. Choose a device to replace, or cancel.",
+        devices: result.devices,
+      })
+    }
     if (result.status === "password_reset_required") {
       return json(res, 403, {
         ok: false,
@@ -27,6 +41,15 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     }
     if (result.status === "locked" || result.status === "invalid") {
       return json(res, 401, { ok: false, error: "Invalid email or password" })
+    }
+
+    if (result.newDevice) {
+      // Never awaited: a slow mailbox must not slow down or fail a sign-in.
+      void sendLoginAlertEmail(result.user.email, {
+        ip: result.deviceIp || "Unknown address",
+        device: result.deviceLabel || "",
+        when: new Date(),
+      })
     }
 
     return json(res, 200, {

@@ -74,6 +74,14 @@
       "destination": "/api/auth?action=session"
     },
     {
+      "source": "/api/auth/sign-out-all",
+      "destination": "/api/auth?action=sign-out-all"
+    },
+    {
+      "source": "/api/auth/devices",
+      "destination": "/api/auth?action=devices"
+    },
+    {
       "source": "/api/db/admin",
       "destination": "/api/db?action=admin"
     },

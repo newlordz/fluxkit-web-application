@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http"
 import { cors, json, queryAuthoritative, readBody } from "../_lib/db.ts"
 import { resetPasswordWithCode } from "../_lib/auth.ts"
 import { serializeEntitlements } from "../_lib/entitlements.ts"
+import { isPasswordBreached } from "../_lib/pwned.ts"
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   cors(req, res)
@@ -22,6 +23,13 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     }
     if (newPassword.length < 12 || newPassword.length > 1024) {
       return json(res, 400, { ok: false, error: "Password must be between 12 and 1024 characters." })
+    }
+    if (await isPasswordBreached(newPassword)) {
+      return json(res, 400, {
+        ok: false,
+        code: "breached_password",
+        error: "That password has appeared in a known data breach. Please choose a different one.",
+      })
     }
 
     const result = await resetPasswordWithCode(email, code, newPassword)

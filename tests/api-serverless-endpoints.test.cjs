@@ -2315,6 +2315,7 @@ test("Auth: register stores a scrypt hash and issues an unverified account", asy
       verificationMailConfigured: () => true,
       sendVerificationEmail: async (email, code) => { sent.push({ email, code }) },
     },
+    "../_lib/pwned.ts": { isPasswordBreached: async () => false },
   })
   const { req, res } = createMockReqRes({ method: "POST", body: { email: "new.member@example.com", password: PASSWORD } })
 

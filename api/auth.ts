@@ -3,6 +3,7 @@ import { cors, json, readBody, type ApiRequest } from "../server/_lib/db.ts"
 import { canonicalAuthSubject } from "../server/_lib/emailPolicy.ts"
 import { consumeAuthRateLimit } from "../server/_lib/auth.ts"
 import google from "../server/auth/google.ts"
+import devices from "../server/auth/devices.ts"
 import login from "../server/auth/login.ts"
 import password from "../server/auth/password.ts"
 import register from "../server/auth/register.ts"
@@ -10,6 +11,7 @@ import resetConfirm from "../server/auth/reset-confirm.ts"
 import resetRequest from "../server/auth/reset-request.ts"
 import resendVerification from "../server/auth/resend-verification.ts"
 import session from "../server/auth/session.ts"
+import signOutAll from "../server/auth/sign-out-all.ts"
 import verifyEmail from "../server/auth/verify-email.ts"
 
 type AuthHandler = (req: ApiRequest, res: ServerResponse) => Promise<unknown>
@@ -18,6 +20,7 @@ type AuthHandler = (req: ApiRequest, res: ServerResponse) => Promise<unknown>
 // 12 functions; vercel.json rewrites map /api/auth/<action> to ?action=<action>, so
 // the public URLs stay unchanged.
 const HANDLERS: Record<string, AuthHandler> = {
+  devices,
   google,
   login,
   register,
@@ -26,10 +29,12 @@ const HANDLERS: Record<string, AuthHandler> = {
   "reset-confirm": resetConfirm,
   "resend-verification": resendVerification,
   session,
+  "sign-out-all": signOutAll,
   "verify-email": verifyEmail,
 }
 
 const RATE_LIMITS: Record<string, { limit: number; windowSeconds: number }> = {
+  devices: { limit: 20, windowSeconds: 900 },
   google: { limit: 30, windowSeconds: 900 },
   login: { limit: 30, windowSeconds: 900 },
   password: { limit: 10, windowSeconds: 900 },
@@ -37,6 +42,7 @@ const RATE_LIMITS: Record<string, { limit: number; windowSeconds: number }> = {
   "reset-request": { limit: 5, windowSeconds: 3600 },
   "reset-confirm": { limit: 20, windowSeconds: 900 },
   "resend-verification": { limit: 5, windowSeconds: 3600 },
+  "sign-out-all": { limit: 10, windowSeconds: 900 },
   "verify-email": { limit: 20, windowSeconds: 900 },
 }
 

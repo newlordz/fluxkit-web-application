@@ -2,17 +2,25 @@ import type { IncomingMessage } from "node:http"
 import crypto from "node:crypto"
 import { promisify } from "node:util"
 import { query, queryAuthoritative, transact } from "./db.ts"
+import { proIsActive } from "./entitlements.ts"
 
-const SESSION_DAYS = 30
+const SESSION_DAYS = 7
+// A session that has seen activity is pushed back to a full 7-day window, but
+// only once its remaining life falls below this mark: one write per session per
+// day instead of one per request.
+const SESSION_RENEW_BELOW_MS = 6 * 24 * 60 * 60 * 1000
 const MAX_FAILED_ATTEMPTS = 5
 const LOCK_MINUTES = 15
 const RESET_MINUTES = 15
 const MAX_RESET_ATTEMPTS = 5
 const SCRYPT = "scrypt"
-const SCRYPT_COST = 16384
+// OWASP-recommended cost (N=2^17). Older N=2^14 hashes keep verifying because
+// the cost is embedded in each stored string, and are upgraded on next sign-in.
+const SCRYPT_COST = 1 << 17
 const SCRYPT_BLOCK = 8
 const SCRYPT_PARALLEL = 1
 const SCRYPT_KEYLEN = 64
+const SCRYPT_MAX_MEM = 256 * 1024 * 1024
 const DUMMY_HASH = `scrypt$${SCRYPT_COST}$${SCRYPT_BLOCK}$${SCRYPT_PARALLEL}$c2FsdA==$${"0".repeat(SCRYPT_KEYLEN * 2)}`
 
 const scrypt = promisify(crypto.scrypt) as (
@@ -43,6 +51,7 @@ export interface AuthUser {
   unlock_expires_at?: Record<string, string> | null
   must_reset_password: boolean
   email_verified: boolean
+  session_expires_at?: string | Date | null
 }
 
 type UserCredential = AuthUser & CredentialRow & {
@@ -60,7 +69,7 @@ export async function hashPasswordScrypt(password: string, salt: string): Promis
     N: SCRYPT_COST,
     r: SCRYPT_BLOCK,
     p: SCRYPT_PARALLEL,
-    maxmem: 128 * 1024 * 1024,
+    maxmem: SCRYPT_MAX_MEM,
   })
   return `${SCRYPT}$${SCRYPT_COST}$${SCRYPT_BLOCK}$${SCRYPT_PARALLEL}$${Buffer.from(salt, "utf8").toString("base64")}$${key.toString("hex")}`
 }
@@ -76,7 +85,7 @@ async function scryptMatch(stored: string, password: string): Promise<boolean> {
     N: Number(n),
     r: Number(r),
     p: Number(p),
-    maxmem: 128 * 1024 * 1024,
+    maxmem: SCRYPT_MAX_MEM,
   })
   return timingSafeEqualHex(key.toString("hex"), digest)
 }
@@ -102,6 +111,243 @@ export function needsPasswordUpgrade(user: { password_hash: string | null }): bo
   return !!user.password_hash && !user.password_hash.startsWith(`${SCRYPT}$`)
 }
 
+/** Cost factor embedded in a stored scrypt hash; 0 when the hash is not scrypt. */
+export function scryptCostOf(stored: string | null): number {
+  if (!stored?.startsWith(`${SCRYPT}$`)) return 0
+  const n = Number(stored.split("$")[1])
+  return Number.isFinite(n) ? n : 0
+}
+
+/** A scrypt hash written before the current cost was adopted. */
+export function needsScryptRehash(user: { password_hash: string | null }): boolean {
+  const cost = scryptCostOf(user.password_hash)
+  return cost > 0 && cost < SCRYPT_COST
+}
+
+function requestIp(req: IncomingMessage): string {
+  const forwarded = req.headers["x-vercel-forwarded-for"]
+  return String(forwarded || req.socket?.remoteAddress || "unknown").split(",")[0].trim().slice(0, 128)
+}
+
+/** A Pro account may keep this many recognised devices at once. */
+export const PRO_DEVICE_LIMIT = 2
+// A device that has not signed in for this long silently frees its slot.
+const DEVICE_ACTIVE_DAYS = 30
+
+export type LoginDeviceInfo = { hash: string; ip: string; device: string; label: string }
+
+export type LoginDeviceRow = {
+  id: string
+  device_hash: string
+  device_label: string | null
+  masked_ip: string | null
+  first_seen_at: string
+  last_seen_at: string
+}
+
+/** What the owner may see about a device: no digest, no full address. */
+export type PublicLoginDevice = {
+  id: string
+  label: string
+  maskedIp: string | null
+  lastSeenAt: string
+}
+
+export type DeviceDecision =
+  | { allowed: true; isNew: boolean }
+  | { allowed: false; devices: PublicLoginDevice[] }
+
+export function describeDevice(userAgent: string): string {
+  const ua = userAgent || ""
+  const browser = /Edg\//.test(ua)
+    ? "Edge"
+    : /OPR\/|Opera/.test(ua)
+      ? "Opera"
+      : /Chrome\/|CriOS/.test(ua)
+        ? "Chrome"
+        : /Firefox\/|FxiOS/.test(ua)
+          ? "Firefox"
+          : /Safari\//.test(ua)
+            ? "Safari"
+            : "Browser"
+  const system = /Windows/.test(ua)
+    ? "Windows"
+    : /iPhone/.test(ua)
+      ? "iPhone"
+      : /iPad/.test(ua)
+        ? "iPad"
+        : /Android/.test(ua)
+          ? "Android"
+          : /Mac OS X|Macintosh/.test(ua)
+            ? "Mac"
+            : /Linux/.test(ua)
+              ? "Linux"
+              : ""
+  return system ? `${browser} · ${system}` : browser
+}
+
+/** Enough address to recognise your own network, never the whole address. */
+export function maskAddress(ip: string): string | null {
+  const value = (ip || "").trim()
+  if (!value || value === "unknown") return null
+  if (value.includes(":")) {
+    const head = value.split(":").filter(Boolean).slice(0, 2).join(":")
+    return head ? `${head}:••••` : null
+  }
+  const parts = value.split(".")
+  return parts.length === 4 ? `${parts[0]}.${parts[1]}.•.•` : null
+}
+
+/**
+ * Devices are recognised by a random id the browser keeps, falling back to the
+ * address + browser pair when that storage was cleared. Only a one-way digest
+ * is stored.
+ */
+export function loginDeviceInfo(req: IncomingMessage): LoginDeviceInfo {
+  const ip = requestIp(req)
+  const device = String(req.headers["user-agent"] || "").slice(0, 180)
+  const sentId = String(req.headers["x-masterfile-device"] || "").trim()
+  const stable = /^[A-Za-z0-9_-]{16,64}$/.test(sentId)
+  const hash = crypto
+    .createHmac("sha256", process.env.SUPABASE_DB_URL || "masterfilepro-login-device")
+    .update(stable ? `id:${sentId}` : `pair:${ip}|${device}`)
+    .digest("hex")
+    .slice(0, 32)
+  return { hash, ip, device, label: describeDevice(device) }
+}
+
+/** Active devices for an account; quiet devices release their slot by age. */
+export async function listLoginDevices(userId: string): Promise<LoginDeviceRow[]> {
+  return queryAuthoritative<LoginDeviceRow>(
+    `select id, device_hash, device_label, masked_ip, first_seen_at, last_seen_at
+       from login_devices
+      where user_id = $1 and last_seen_at > now() - make_interval(days => $2)
+      order by last_seen_at desc
+      limit 20`,
+    [userId, DEVICE_ACTIVE_DAYS],
+  )
+}
+
+async function recordLoginDevice(userId: string, info: LoginDeviceInfo): Promise<boolean> {
+  const rows = await queryAuthoritative<{ is_new: boolean }>(
+    `insert into login_devices (user_id, device_hash, device_label, masked_ip, first_seen_at, last_seen_at)
+     values ($1, $2, $3, $4, now(), now())
+     on conflict (user_id, device_hash) do update
+       set last_seen_at = now(),
+           device_label = coalesce(excluded.device_label, login_devices.device_label),
+           masked_ip = coalesce(excluded.masked_ip, login_devices.masked_ip)
+     returning (first_seen_at = last_seen_at) as is_new`,
+    [userId, info.hash, info.label, maskAddress(info.ip)],
+  )
+  return rows[0]?.is_new === true
+}
+
+let deviceHashColumn: boolean | null = null
+
+async function sessionsSupportDeviceHash(q: Sql): Promise<boolean> {
+  if (deviceHashColumn !== null) return deviceHashColumn
+  try {
+    const rows = await q(
+      `select 1 from information_schema.columns
+        where table_schema = 'public' and table_name = 'sessions' and column_name = 'device_hash'
+        limit 1`,
+    )
+    deviceHashColumn = rows.length > 0
+  } catch {
+    return false
+  }
+  return deviceHashColumn
+}
+
+async function revokeDeviceSessions(userId: string, deviceHash: string): Promise<void> {
+  try {
+    if (!(await sessionsSupportDeviceHash(queryAuthoritative))) return
+    await queryAuthoritative(
+      `update sessions set revoked_at = now()
+        where user_id = $1 and device_hash = $2 and revoked_at is null`,
+      [userId, deviceHash],
+    )
+  } catch {}
+}
+
+function publicDevices(rows: LoginDeviceRow[]): PublicLoginDevice[] {
+  return rows.map((row) => ({
+    id: row.id,
+    label: row.device_label || "Unknown device",
+    maskedIp: row.masked_ip,
+    lastSeenAt:
+      typeof row.last_seen_at === "string" ? row.last_seen_at : new Date(row.last_seen_at).toISOString(),
+  }))
+}
+
+/**
+ * Decides whether this sign-in may proceed. Pro accounts are capped at
+ * PRO_DEVICE_LIMIT recognised devices; a blocked sign-in is offered the list so
+ * the owner can replace one. Any tracking failure allows the sign-in.
+ */
+export async function enforceLoginDevice(
+  user: Pick<AuthUser, "id" | "subscription_tier" | "pro_status" | "pro_expires_at">,
+  info: LoginDeviceInfo,
+  removeDeviceId?: string,
+): Promise<DeviceDecision> {
+  try {
+    const devices = await listLoginDevices(user.id)
+    const known = devices.some((row) => row.device_hash === info.hash)
+
+    if (!proIsActive(user)) {
+      return { allowed: true, isNew: await recordLoginDevice(user.id, info) }
+    }
+    if (known) {
+      try {
+        await recordLoginDevice(user.id, info)
+      } catch {}
+      return { allowed: true, isNew: false }
+    }
+
+    let active = devices
+    if (removeDeviceId) {
+      const target = active.find((row) => row.id === removeDeviceId)
+      if (!target) return { allowed: false, devices: publicDevices(active) }
+      await queryAuthoritative(`delete from login_devices where user_id = $1 and id = $2`, [
+        user.id,
+        target.id,
+      ])
+      await revokeDeviceSessions(user.id, target.device_hash)
+      active = active.filter((row) => row.id !== target.id)
+    }
+
+    if (active.length >= PRO_DEVICE_LIMIT) return { allowed: false, devices: publicDevices(active) }
+    return { allowed: true, isNew: await recordLoginDevice(user.id, info) }
+  } catch {
+    // The device table may not exist until the migration is applied; a sign-in
+    // must never be refused because tracking is unavailable.
+    return { allowed: true, isNew: false }
+  }
+}
+
+export type RemoveDeviceResult = "removed" | "current" | "missing"
+
+/** Removes a device and ends that machine's sessions, unless it is this one. */
+export async function removeLoginDevice(
+  userId: string,
+  deviceId: string,
+  currentDeviceHash?: string,
+): Promise<RemoveDeviceResult> {
+  const rows = await queryAuthoritative<{ device_hash: string }>(
+    `select device_hash from login_devices where user_id = $1 and id = $2 limit 1`,
+    [userId, deviceId],
+  )
+  const row = rows[0]
+  if (!row) return "missing"
+  if (currentDeviceHash && row.device_hash === currentDeviceHash) return "current"
+  await queryAuthoritative(`delete from login_devices where user_id = $1 and id = $2`, [
+    userId,
+    deviceId,
+  ])
+  await revokeDeviceSessions(userId, row.device_hash)
+  return "removed"
+}
+
 export function isLocked(user: { failed_attempts: number; locked_until: string | null }): boolean {
   return !!user.locked_until && new Date(user.locked_until).getTime() > Date.now()
 }
@@ -110,24 +356,46 @@ export function hashSessionToken(token: string): string {
   return `sha256$${crypto.createHash("sha256").update(token).digest("hex")}`
 }
 
-async function issueSession(sql: Sql, userId: string): Promise<{ token: string; expiresAt: Date }> {
+async function issueSession(
+  sql: Sql,
+  userId: string,
+  deviceHash?: string,
+): Promise<{ token: string; expiresAt: Date }> {
   const token = crypto.randomBytes(32).toString("hex")
   const expiresAt = new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000)
-  await sql(
-    `insert into sessions (token, user_id, expires_at) values ($1, $2, $3)`,
-    [hashSessionToken(token), userId, expiresAt],
-  )
+  if (deviceHash && (await sessionsSupportDeviceHash(sql))) {
+    await sql(
+      `insert into sessions (token, user_id, expires_at, device_hash) values ($1, $2, $3, $4)`,
+      [hashSessionToken(token), userId, expiresAt, deviceHash],
+    )
+  } else {
+    await sql(
+      `insert into sessions (token, user_id, expires_at) values ($1, $2, $3)`,
+      [hashSessionToken(token), userId, expiresAt],
+    )
+  }
   return { token, expiresAt }
 }
 
-export async function createSession(userId: string): Promise<{ token: string; expiresAt: Date }> {
-  return issueSession(queryAuthoritative, userId)
+export async function createSession(
+  userId: string,
+  deviceHash?: string,
+): Promise<{ token: string; expiresAt: Date }> {
+  return issueSession(queryAuthoritative, userId, deviceHash)
 }
 
 export async function revokeSession(token: string): Promise<void> {
   await queryAuthoritative(
     `update sessions set revoked_at = now() where token = $1 and revoked_at is null`,
     [hashSessionToken(token)],
+  )
+}
+
+/** Ends every live session for the account, including the caller's own. */
+export async function revokeAllSessions(userId: string): Promise<void> {
+  await queryAuthoritative(
+    `update sessions set revoked_at = now() where user_id = $1 and revoked_at is null`,
+    [userId],
   )
 }
 
@@ -139,7 +407,8 @@ export async function currentUser(req: IncomingMessage): Promise<AuthUser | null
   const rows = await queryAuthoritative<AuthUser>(
     `select u.id, u.email, u.name, u.provider, u.role, u.subscription_tier, u.pro_status,
             u.pro_expires_at, u.unlocked_tools, u.unlock_expires_at,
-            u.must_reset_password, (u.email_verified_at is not null) as email_verified
+            u.must_reset_password, (u.email_verified_at is not null) as email_verified,
+            s.expires_at as session_expires_at
        from sessions s
        join users u on u.id = s.user_id
       where s.token = $1 and s.revoked_at is null and s.expires_at > now()
@@ -147,7 +416,22 @@ export async function currentUser(req: IncomingMessage): Promise<AuthUser | null
       limit 1`,
     [hash],
   )
-  return rows[0] ?? null
+  const user = rows[0] ?? null
+  if (!user?.session_expires_at) return user
+
+  // Idle timeout renewal: a used session is pushed back to a full window, but a
+  // renewal failure (transient DB error) must not turn a valid session invalid.
+  const remaining = new Date(user.session_expires_at).getTime() - Date.now()
+  if (Number.isFinite(remaining) && remaining < SESSION_RENEW_BELOW_MS) {
+    try {
+      await queryAuthoritative(
+        `update sessions set expires_at = now() + make_interval(days => $2)
+          where token = $1 and revoked_at is null`,
+        [hash, SESSION_DAYS],
+      )
+    } catch {}
+  }
+  return user
 }
 
 export async function requireActiveUser(req: IncomingMessage): Promise<AuthUser | null> {
@@ -165,13 +449,25 @@ export const requireAdmin = (req: IncomingMessage) => requireRole(req, ["admin",
 export async function authenticatePassword(
   email: string,
   password: string,
+  req?: IncomingMessage,
+  options?: { removeDeviceId?: string },
 ): Promise<
   | { status: "invalid" }
   | { status: "locked" }
   | { status: "password_reset_required" }
-  | { status: "ok"; user: AuthUser; token: string; expiresAt: Date }
+  | { status: "device_limit"; devices: PublicLoginDevice[] }
+  | {
+      status: "ok"
+      user: AuthUser
+      token: string
+      expiresAt: Date
+      newDevice: boolean
+      deviceIp?: string
+      deviceLabel?: string
+    }
 > {
   const cleanEmail = email.trim().toLowerCase()
+  const deviceState: { info: LoginDeviceInfo | null } = { info: null }
   const result = await transact(async (sql) => {
     const [user] = await sql<UserCredential>(
       `select id, email, name, provider, role, subscription_tier, pro_status,
@@ -206,6 +502,29 @@ export async function authenticatePassword(
       return { status: "invalid" as const }
     }
 
+    if (needsScryptRehash(user)) {
+      // The plaintext is in hand only at this moment, so an older hash is
+      // rewritten to the current cost before the session is issued.
+      const salt = generateSalt()
+      const hash = await hashPasswordScrypt(password, salt)
+      await sql(
+        `update users set password_salt = $2, password_hash = $3, updated_at = now() where id = $1`,
+        [user.id, salt, hash],
+      )
+    }
+
+    // Pro accounts are capped at two recognised devices. A blocked sign-in gets
+    // the device list instead of a session, so the owner can replace one.
+    let newDevice = false
+    if (req) {
+      deviceState.info = loginDeviceInfo(req)
+      const decision = await enforceLoginDevice(user, deviceState.info, options?.removeDeviceId)
+      if (!decision.allowed) {
+        return { status: "device_limit" as const, devices: decision.devices }
+      }
+      newDevice = decision.isNew
+    }
+
     const mustReset = user.must_reset_password
     await sql(
       `update users set failed_attempts = 0, locked_until = null, last_login_at = now(), updated_at = now()
@@ -213,14 +532,22 @@ export async function authenticatePassword(
       [user.id],
     )
 
-    const session = await issueSession(sql, user.id)
+    const session = await issueSession(sql, user.id, deviceState.info?.hash)
     return {
       status: "ok" as const,
       user: { ...user, must_reset_password: mustReset },
       ...session,
+      newDevice,
     }
   })
 
+  if (result.status === "ok" && req) {
+    return {
+      ...result,
+      deviceIp: deviceState.info?.ip,
+      deviceLabel: deviceState.info?.label || deviceState.info?.device,
+    }
+  }
   return result
 }
 
@@ -231,8 +558,7 @@ export async function consumeAuthRateLimit(
   windowSeconds: number,
   subject = "",
 ): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
-  const forwarded = req.headers["x-vercel-forwarded-for"]
-  const ip = String(forwarded || req.socket?.remoteAddress || "unknown").split(",")[0].trim().slice(0, 128)
+  const ip = requestIp(req)
   // An account-scoped bucket omits the address on purpose: the same email must
   // stay throttled even when a VPN gives the caller a new IP. Callers that do
   // not know the account keep using the address bucket.
@@ -343,6 +669,13 @@ export async function verifyCurrentPassword(
         [userId, MAX_FAILED_ATTEMPTS, LOCK_MINUTES],
       )
       return false
+    }
+    if (needsScryptRehash(row)) {
+      const salt = generateSalt()
+      await sql(
+        `update users set password_salt = $2, password_hash = $3, updated_at = now() where id = $1`,
+        [userId, salt, await hashPasswordScrypt(currentPassword, salt)],
+      )
     }
     await sql(
       `update users set failed_attempts = 0, locked_until = null, updated_at = now() where id = $1`,

@@ -245,6 +245,30 @@ export async function sendPasswordResetEmail(email: string, code: string): Promi
   if (!response.ok) throw new Error("Password recovery email could not be delivered")
 }
 
+export interface LoginAlertEmailInput {
+  ip: string
+  device: string
+  when: Date
+}
+
+/**
+ * Best-effort "new sign-in" notice. Delivery problems are swallowed by
+ * sendTransactional: the sign-in itself must never depend on the mailbox.
+ */
+export async function sendLoginAlertEmail(to: string, input: LoginAlertEmailInput): Promise<boolean> {
+  const when = escapeHtml(input.when.toUTCString())
+  const device = escapeHtml(input.device.trim() || "An unrecognised browser")
+  const ip = escapeHtml(input.ip.trim() || "Unknown address")
+  return sendTransactional({
+    to,
+    subject: "New sign-in to your MasterfilePro account",
+    html:
+      `<p>A sign-in to your MasterfilePro account was recorded from a device we haven't seen before.</p>` +
+      `<p><strong>Time:</strong> ${when}<br /><strong>Device:</strong> ${device}<br /><strong>Network address:</strong> ${ip}</p>` +
+      `<p>If this was you, no action is needed. If you don't recognise it, change your password and choose "Sign out of all devices" in Workspace settings.</p>`,
+  })
+}
+
 function escapeHtml(value: string): string {
   return value
     .replace(/&/g, "&amp;")

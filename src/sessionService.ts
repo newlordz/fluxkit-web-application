@@ -103,6 +103,60 @@ export function clearSessionToken(): void {
   clearLegacyToken()
 }
 
+const DEVICE_ID_KEY = "masterfilepro-device-id"
+
+/**
+ * A random id kept in this browser so one machine is recognised across
+ * networks. It is not a credential: the server stores only a one-way digest.
+ */
+export function getDeviceId(): string | null {
+  try {
+    const storage = typeof window !== "undefined" ? window.localStorage : null
+    if (!storage) return null
+    const stored = storage.getItem(DEVICE_ID_KEY)
+    if (stored && /^[A-Za-z0-9_-]{16,64}$/.test(stored)) return stored
+    const api = typeof window !== "undefined" ? window.crypto : undefined
+    let raw = ""
+    if (api && typeof api.randomUUID === "function") {
+      raw = api.randomUUID()
+    } else if (api && typeof api.getRandomValues === "function") {
+      const bytes = new Uint8Array(16)
+      api.getRandomValues(bytes)
+      raw = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")
+    }
+    if (!raw) return null
+    const id = `dev_${raw.replace(/-/g, "")}`
+    storage.setItem(DEVICE_ID_KEY, id)
+    return id
+  } catch {
+    return null
+  }
+}
+
+export function deviceHeaders(): Record<string, string> {
+  const id = getDeviceId()
+  return id ? { "X-Masterfile-Device": id } : {}
+}
+
+/** A device the account has signed in from, as shown in the chooser. */
+export interface LoginDeviceSummary {
+  id: string
+  label: string
+  maskedIp?: string | null
+  lastSeenAt: string
+  current?: boolean
+}
+
+export class DeviceLimitError extends Error {
+  devices: LoginDeviceSummary[]
+
+  constructor(devices: LoginDeviceSummary[], message?: string) {
+    super(message || "This account is signed in on the maximum of two devices for Pro.")
+    this.name = "DeviceLimitError"
+    this.devices = devices
+  }
+}
+
 /** Authorization header for privileged requests; empty when signed out. */
 export function authHeaders(
   extra: Record<string, string> = {},
@@ -141,24 +195,56 @@ export function sharedGetJson(path: string): Promise<any | null> {
 export async function serverSignIn(
   email: string,
   password: string,
+  removeDeviceId?: string,
 ): Promise<ServerSession | null> {
   let data: any
   try {
     const res = await fetch("/api/auth/login", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email, password }),
+      headers: { "Content-Type": "application/json", ...deviceHeaders() },
+      body: JSON.stringify({
+        email,
+        password,
+        ...(removeDeviceId ? { removeDeviceId } : {}),
+      }),
     })
     data = await res.json().catch(() => null)
   } catch {
     return null
   }
   if (!data?.ok || !data?.token) {
+    if (data?.code === "device_limit") throw new DeviceLimitError(data.devices || [], data.error)
     if (data?.code === "password_reset_required") throw new Error(data.error)
     return null
   }
   setSessionToken(data.token)
   return data as ServerSession
+}
+
+export async function serverListDevices(): Promise<{
+  ok: boolean
+  pro?: boolean
+  limit?: number
+  devices?: LoginDeviceSummary[]
+} | null> {
+  if (!getSessionToken()) return null
+  try {
+    const res = await fetch("/api/auth/devices", { headers: { ...authHeaders(), ...deviceHeaders() } })
+    return (await res.json().catch(() => null)) as any
+  } catch {
+    return null
+  }
+}
+
+export async function serverRemoveDevice(
+  deviceId: string,
+): Promise<{ ok: boolean; error?: string } | null> {
+  if (!getSessionToken()) return null
+  return postJson(
+    "/api/auth/devices",
+    { deviceId },
+    { ...authHeaders(), ...deviceHeaders() },
+  )
 }
 
 /** Creates the account server-side; browser-local credentials never authenticate. */
@@ -195,6 +281,28 @@ export async function serverSignOut(): Promise<void> {
     })
   } catch {
     // The local token is already gone; a failed revoke is not worth surfacing.
+  }
+}
+
+/**
+ * Ends every server session for this account, including this one. The local
+ * token is always cleared; `false` means the server could not be reached, so
+ * other devices may still be signed in and the UI must say so.
+ */
+export async function serverSignOutAll(): Promise<boolean> {
+  const token = getSessionToken()
+  clearSessionToken()
+  clearSessionVerification()
+  if (!token) return true
+  try {
+    const res = await fetch("/api/auth/sign-out-all", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    })
+    const data = await res.json().catch(() => null)
+    return Boolean(res.ok && data?.ok)
+  } catch {
+    return false
   }
 }
 

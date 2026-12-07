@@ -696,6 +696,7 @@ test("another administrator cannot reset the root administrator's password", asy
       changePasswordWithCurrent: async () => { passwordChanges++; return true },
       createSession: async () => { throw new Error("must not issue a root session") },
     },
+    "../_lib/pwned.ts": { isPasswordBreached: async () => false },
   })
   const res = { statusCode: 200, body: null }
   await handler({ method: "POST" }, res)
@@ -777,6 +778,7 @@ test("a signed-in Google-only user can set a backup password without a current p
       changePasswordWithCurrent: async () => { throw new Error("must not require a first current password") },
       createSession: async () => ({ token: "replacement-session", expiresAt: new Date("2027-01-01T00:00:00Z") }),
     },
+    "../_lib/pwned.ts": { isPasswordBreached: async () => false },
   })
   const res = response()
   await handler({ method: "POST" }, res)
@@ -808,6 +810,7 @@ test("a Google account with an existing backup password must provide the current
       changePasswordWithCurrent: async () => { currentPasswordChecks++; return false },
       createSession: async () => { throw new Error("must not issue a session") },
     },
+    "../_lib/pwned.ts": { isPasswordBreached: async () => false },
   })
   const res = response()
   await handler({ method: "POST" }, res)
@@ -838,6 +841,7 @@ test("an email account cannot use the Google first-password bypass", async () =>
       changePasswordWithCurrent: async () => { currentPasswordChecks++; return false },
       createSession: async () => { throw new Error("must not issue a session") },
     },
+    "../_lib/pwned.ts": { isPasswordBreached: async () => false },
   })
   const res = response()
   await handler({ method: "POST" }, res)
@@ -859,4 +863,354 @@ test("new sessions return an opaque token but persist only its hash", async () =
   assert.equal(stored[2], session.expiresAt)
 })
 
+
+
+test("sessions expire on a seven-day idle window and renew only near the end", async () => {
+  const day = 24 * 60 * 60 * 1000
+  const calls = []
+  const token = "c".repeat(64)
+  let expires = new Date(Date.now() + 2 * day)
+  const auth = authHarness({
+    queryAuthoritative: async (sql, params) => {
+      calls.push({ sql, params })
+      if (sql.includes("from sessions s")) return [{ ...ACCOUNT, session_expires_at: expires }]
+      return []
+    },
+  })
+  const req = { headers: { authorization: `Bearer ${token}` } }
+
+  await auth.currentUser(req)
+  const renewal = calls.find((call) => call.sql.includes("update sessions set expires_at"))
+  assert.ok(renewal, "a session with two days left is pushed back to a full window")
+  assert.deepEqual(Array.from(renewal.params), [auth.hashSessionToken(token), 7])
+
+  calls.length = 0
+  expires = new Date(Date.now() + 6.5 * day)
+  await auth.currentUser(req)
+  assert.equal(
+    calls.filter((call) => call.sql.includes("update sessions set expires_at")).length,
+    0,
+    "a session that was just renewed is not rewritten on every request",
+  )
+})
+
+test("signing out everywhere revokes every session for the account", async () => {
+  const calls = []
+  const auth = authHarness({
+    queryAuthoritative: async (sql, params) => { calls.push({ sql, params }); return [] },
+  })
+  await auth.revokeAllSessions("usr_member")
+  assert.equal(calls.length, 1)
+  assert.match(calls[0].sql, /update sessions set revoked_at = now\(\) where user_id = \$1 and revoked_at is null/)
+  assert.deepEqual(Array.from(calls[0].params), ["usr_member"])
+})
+
+test("scrypt cost moved to N=2^17 while older hashes still verify and are upgraded", async () => {
+  const auth = authHarness({ queryAuthoritative: async () => [] })
+  const password = "CostUpgradePassword2026!"
+  const salt = auth.generateSalt()
+  const hash = await auth.hashPasswordScrypt(password, salt)
+  assert.equal(auth.scryptCostOf(hash), 131072)
+  assert.equal(auth.needsScryptRehash({ password_hash: hash }), false)
+
+  const oldSalt = "salt_legacy_cost"
+  const key = await new Promise((resolve, reject) => {
+    require("node:crypto").scrypt(
+      password,
+      oldSalt,
+      64,
+      { N: 16384, r: 8, p: 1, maxmem: 128 * 1024 * 1024 },
+      (err, derived) => (err ? reject(err) : resolve(derived)),
+    )
+  })
+  const oldHash = `scrypt$16384$8$1$${Buffer.from(oldSalt, "utf8").toString("base64")}$${key.toString("hex")}`
+  assert.equal(await auth.verifyPassword({ password_salt: oldSalt, password_hash: oldHash }, password), true)
+  assert.equal(auth.needsScryptRehash({ password_hash: oldHash }), true)
+})
+
+test("breached-password lookup only sends the SHA-1 prefix and fails open", async () => {
+  const crypto = require("node:crypto")
+  const password = "CorrectHorseBatteryStaple2026!"
+  const digest = crypto.createHash("sha1").update(password, "utf8").digest("hex").toUpperCase()
+  const requested = []
+  const pwned = loadModule("server/_lib/pwned.ts", {}, {
+    fetch: async (url, init) => {
+      requested.push({ url: String(url), headers: init?.headers })
+      return { ok: true, text: async () => `0000000000000000000000000000000000A:1\r\n${digest.slice(5)}:42\r\n` }
+    },
+  })
+
+  assert.equal(await pwned.isPasswordBreached(password), true)
+  assert.equal(await pwned.isPasswordBreached("Not-A-Breached-Password-2026"), false)
+  assert.equal(requested[0].url, `https://api.pwnedpasswords.com/range/${digest.slice(0, 5)}`)
+  assert.equal(requested[0].headers["Add-Padding"], "true")
+  assert.ok(!requested[0].url.includes(digest.slice(5)), "the full hash never leaves the server")
+
+  const offline = loadModule("server/_lib/pwned.ts", {}, { fetch: async () => { throw new Error("offline") } })
+  assert.equal(await offline.isPasswordBreached(password), false, "a failed check never blocks the password")
+
+  const refused = loadModule("server/_lib/pwned.ts", {}, { fetch: async () => ({ ok: false, text: async () => "" }) })
+  assert.equal(await refused.isPasswordBreached(password), false)
+})
+
+test("sign-up refuses a password found in a breach", async () => {
+  let queried = 0
+  const handler = loadModule("server/auth/register.ts", {
+    "../_lib/db.ts": {
+      cors: () => {},
+      json: (res, status, payload) => { res.statusCode = status; res.body = payload },
+      readBody: async () => ({ email: "person@company.com", password: "BreachedPassword2026!" }),
+      queryAuthoritative: async () => { queried++; return [] },
+    },
+    "../_lib/auth.ts": {},
+    "../_lib/mail.ts": { verificationMailConfigured: () => true, sendVerificationEmail: async () => {} },
+    "../_lib/pwned.ts": { isPasswordBreached: async () => true },
+  })
+  const res = { statusCode: 200, body: null }
+  await handler({ method: "POST" }, res)
+
+  assert.equal(res.statusCode, 400)
+  assert.equal(res.body.code, "breached_password")
+  assert.equal(queried, 0, "no account row is written for a breached password")
+})
+
+test("a sign-in from a new device sends one alert", async () => {
+  const sent = []
+  const handler = loadModule("server/auth/login.ts", {
+    "../_lib/db.ts": {
+      cors: () => {},
+      json: (res, status, payload) => { res.statusCode = status; res.body = payload },
+      readBody: async () => ({ email: ACCOUNT.email, password: "Password2026!" }),
+    },
+    "../_lib/auth.ts": {
+      authenticatePassword: async () => ({
+        status: "ok",
+        user: { ...ACCOUNT, provider: "email" },
+        token: "t",
+        expiresAt: new Date(),
+        newDevice: true,
+        deviceIp: "203.0.113.9",
+        deviceLabel: "Firefox on Linux",
+      }),
+    },
+    "../_lib/mail.ts": { sendLoginAlertEmail: async (to, input) => { sent.push({ to, input }); return true } },
+  })
+  const res = { statusCode: 200, body: null }
+  await handler({ method: "POST", headers: {} }, res)
+
+  assert.equal(res.statusCode, 200)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].to, ACCOUNT.email)
+  assert.equal(sent[0].input.ip, "203.0.113.9")
+})
+
+// --- Pro device limit ---
+
+const DEVICE_PASSWORD = "DeviceLimitPassword2026!"
+
+async function proPasswordUser() {
+  const helper = authHarness({})
+  const salt = helper.generateSalt()
+  return {
+    password: DEVICE_PASSWORD,
+    user: {
+      ...ACCOUNT,
+      subscription_tier: "pro",
+      pro_status: "active",
+      pro_expires_at: null,
+      password_salt: salt,
+      password_hash: await helper.hashPasswordScrypt(DEVICE_PASSWORD, salt),
+    },
+  }
+}
+
+function seenDevice(id, hash, label) {
+  const now = new Date().toISOString()
+  return {
+    id,
+    device_hash: hash,
+    device_label: label,
+    masked_ip: "203.0.113.•",
+    first_seen_at: now,
+    last_seen_at: now,
+  }
+}
+
+test("a Pro account's third device is offered a replacement instead of a session", async () => {
+  const { password, user } = await proPasswordUser()
+  const headers = {
+    "x-masterfile-device": "device-c-abcdef1234567890",
+    "user-agent": "Mozilla/5.0 Chrome/120 Windows",
+  }
+  const calls = []
+  const devices = [
+    seenDevice("dev_a", "hash-a", "Chrome · Windows"),
+    seenDevice("dev_b", "hash-b", "Safari · iPhone"),
+  ]
+  const auth = authHarness({
+    transact: async (fn) => fn(async (sql, params) => {
+      calls.push({ sql, params })
+      return sql.includes("for update") ? [user] : []
+    }),
+    queryAuthoritative: async (sql, params) => {
+      calls.push({ sql, params })
+      return sql.includes("from login_devices") ? devices : []
+    },
+  })
+
+  const result = await auth.authenticatePassword(user.email, password, { headers })
+
+  assert.equal(result.status, "device_limit")
+  assert.deepEqual(
+    result.devices.map((device) => device.label),
+    ["Chrome · Windows", "Safari · iPhone"],
+  )
+  assert.ok(result.devices.every((device) => !("device_hash" in device)))
+  assert.ok(calls.every((call) => !call.sql.includes("insert into sessions")))
+  assert.ok(calls.every((call) => !call.sql.includes("insert into login_devices")))
+  const list = calls.find((call) => call.sql.includes("from login_devices"))
+  assert.match(list.sql, /make_interval\(days => \$2\)/, "quiet devices release their slot after 30 days")
+  assert.deepEqual(Array.from(list.params), [user.id, 30])
+})
+
+test("a recognised device signs in normally even when both Pro slots are taken", async () => {
+  const { password, user } = await proPasswordUser()
+  const headers = { "x-masterfile-device": "device-a-abcdef1234567890" }
+  const knownHash = authHarness({}).loginDeviceInfo({ headers }).hash
+  const calls = []
+  const auth = authHarness({
+    transact: async (fn) => fn(async (sql, params) => {
+      calls.push({ sql, params })
+      return sql.includes("for update") ? [user] : []
+    }),
+    queryAuthoritative: async (sql, params) => {
+      calls.push({ sql, params })
+      if (sql.includes("from login_devices")) {
+        return [
+          seenDevice("dev_a", knownHash, "Chrome · Windows"),
+          seenDevice("dev_b", "hash-b", "Safari · iPhone"),
+        ]
+      }
+      if (sql.includes("insert into login_devices")) return [{ is_new: false }]
+      return []
+    },
+  })
+
+  const result = await auth.authenticatePassword(user.email, password, { headers })
+
+  assert.equal(result.status, "ok")
+  assert.equal(result.newDevice, false)
+  assert.ok(calls.some((call) => call.sql.includes("insert into sessions")))
+})
+
+test("choosing a device to replace signs that machine out and completes the sign-in", async () => {
+  const { password, user } = await proPasswordUser()
+  const headers = { "x-masterfile-device": "device-c-abcdef1234567890" }
+  const newHash = authHarness({}).loginDeviceInfo({ headers }).hash
+  const calls = []
+  const auth = authHarness({
+    transact: async (fn) => fn(async (sql, params) => {
+      calls.push({ sql, params })
+      return sql.includes("for update") ? [user] : []
+    }),
+    queryAuthoritative: async (sql, params) => {
+      calls.push({ sql, params })
+      if (sql.includes("from login_devices")) {
+        return [
+          seenDevice("dev_a", "hash-a", "Chrome · Windows"),
+          seenDevice("dev_b", "hash-b", "Safari · iPhone"),
+        ]
+      }
+      if (sql.includes("information_schema")) return [{ one: 1 }]
+      if (sql.includes("insert into login_devices")) return [{ is_new: true }]
+      return []
+    },
+  })
+
+  const result = await auth.authenticatePassword(
+    user.email,
+    password,
+    { headers },
+    { removeDeviceId: "dev_a" },
+  )
+
+  assert.equal(result.status, "ok")
+  assert.equal(result.newDevice, true)
+  const deletion = calls.find((call) => call.sql.includes("delete from login_devices"))
+  assert.deepEqual(Array.from(deletion.params), [user.id, "dev_a"])
+  const revoke = calls.find(
+    (call) => call.sql.includes("update sessions set revoked_at") && call.sql.includes("device_hash"),
+  )
+  assert.deepEqual(Array.from(revoke.params), [user.id, "hash-a"])
+  const insert = calls.find((call) => call.sql.includes("insert into sessions"))
+  assert.match(insert.sql, /device_hash/, "the new session is tied to this device")
+  assert.equal(insert.params[3], newHash)
+})
+
+test("standard accounts are never capped by device count", async () => {
+  const helper = authHarness({})
+  const salt = helper.generateSalt()
+  const user = {
+    ...ACCOUNT,
+    password_salt: salt,
+    password_hash: await helper.hashPasswordScrypt(DEVICE_PASSWORD, salt),
+  }
+  const headers = { "x-masterfile-device": "device-z-abcdef1234567890" }
+  const auth = authHarness({
+    transact: async (fn) => fn(async (sql) => (sql.includes("for update") ? [user] : [])),
+    queryAuthoritative: async (sql) => {
+      if (sql.includes("from login_devices")) {
+        return [1, 2, 3, 4, 5].map((index) => seenDevice(`dev_${index}`, `h${index}`, `Device ${index}`))
+      }
+      if (sql.includes("insert into login_devices")) return [{ is_new: true }]
+      return []
+    },
+  })
+
+  const result = await auth.authenticatePassword(user.email, DEVICE_PASSWORD, { headers })
+
+  assert.equal(result.status, "ok")
+})
+
+test("the devices endpoint lists recognisable devices and removes one", async () => {
+  const removed = []
+  const handler = loadModule("server/auth/devices.ts", {
+    "../_lib/db.ts": {
+      cors: () => {},
+      json: (res, status, payload) => {
+        res.statusCode = status
+        res.body = payload
+      },
+      readBody: async () => ({ deviceId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }),
+    },
+    "../_lib/auth.ts": {
+      PRO_DEVICE_LIMIT: 2,
+      requireActiveUser: async () => ({ ...ACCOUNT, subscription_tier: "pro", pro_status: "active" }),
+      listLoginDevices: async () => [
+        seenDevice("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "hash-a", "Chrome · Windows"),
+        seenDevice("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "hash-current", "Safari · iPhone"),
+      ],
+      loginDeviceInfo: () => ({ hash: "hash-current", ip: "203.0.113.9", device: "ua", label: "Safari · iPhone" }),
+      removeLoginDevice: async (userId, deviceId, currentHash) => {
+        removed.push({ userId, deviceId, currentHash })
+        return "removed"
+      },
+    },
+    "../_lib/entitlements.ts": { proIsActive: () => true },
+  })
+
+  const listRes = { statusCode: 200, body: null }
+  await handler({ method: "GET", headers: {} }, listRes)
+  assert.equal(listRes.statusCode, 200)
+  assert.equal(listRes.body.pro, true)
+  assert.equal(listRes.body.limit, 2)
+  assert.equal(listRes.body.devices.length, 2)
+  assert.equal(listRes.body.devices[1].current, true)
+  assert.ok(listRes.body.devices.every((device) => !("device_hash" in device)))
+
+  const removeRes = { statusCode: 200, body: null }
+  await handler({ method: "POST", headers: {} }, removeRes)
+  assert.equal(removeRes.statusCode, 200)
+  assert.deepEqual(removed, [{ userId: ACCOUNT.id, deviceId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", currentHash: "hash-current" }])
+})
 

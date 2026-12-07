@@ -5,6 +5,7 @@ import { createSession, createVerificationCode, generateSalt, hashPasswordScrypt
 import { serializeEntitlements } from "../_lib/entitlements.ts"
 import { isDisposableEmailAddress } from "../_lib/emailPolicy.ts"
 import { sendVerificationEmail, verificationMailConfigured } from "../_lib/mail.ts"
+import { isPasswordBreached } from "../_lib/pwned.ts"
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   cors(req, res)
@@ -37,6 +38,13 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       return json(res, 503, {
         ok: false,
         error: "Sign-up is temporarily unavailable. Please try again shortly.",
+      })
+    }
+    if (await isPasswordBreached(password)) {
+      return json(res, 400, {
+        ok: false,
+        code: "breached_password",
+        error: "That password has appeared in a known data breach. Please choose a different one.",
       })
     }
 

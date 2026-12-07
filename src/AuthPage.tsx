@@ -23,12 +23,15 @@ import MasterfileLogo from "./MasterfileLogo"
 
 import {
   authConnected,
+  DeviceLimitError,
   isConnected,
   requestPasswordReset,
   completePasswordReset,
   signIn,
+  signInReplacingDevice,
   signUp,
   signOut,
+  type LoginDeviceSummary,
   type UserAccount,
 } from "./authService"
 
@@ -124,6 +127,16 @@ function PasswordInput({
   )
 }
 
+function lastSeenLabel(iso: string): string {
+  const time = Date.parse(iso)
+  if (!Number.isFinite(time)) return "recently"
+  const days = Math.floor((Date.now() - time) / 86_400_000)
+  if (days <= 0) return "today"
+  if (days === 1) return "yesterday"
+  if (days < 30) return `${days} days ago`
+  return "over a month ago"
+}
+
 export default function AuthPage({
   mode,
 
@@ -173,6 +186,9 @@ export default function AuthPage({
   const [confirmResetPassword, setConfirmResetPassword] = useState("")
   const [resetCompleted, setResetCompleted] = useState(false)
 
+  const [deviceLimit, setDeviceLimit] = useState<LoginDeviceSummary[] | null>(null)
+  const [replacingDevice, setReplacingDevice] = useState("")
+
   const notify = useNotify()
 
   const registration = mode === "sign-up"
@@ -202,6 +218,70 @@ export default function AuthPage({
     setFeedback("")
 
     setStatus("idle")
+
+    setDeviceLimit(null)
+  }
+
+  const completeSignIn = (result: UserAccount) => {
+    setStatus("success")
+
+    const msg =
+      (result as UserAccount & { message?: string })?.message ||
+      (registration ? "Account created successfully." : "Successfully signed in.")
+
+    setFeedback(msg)
+
+    setValues((v) => ({ ...v, password: "", confirm: "" }))
+
+    setDeviceLimit(null)
+
+    notify(msg, "success")
+
+    if (onAuthSuccess) {
+      onAuthSuccess(result as UserAccount)
+    }
+
+    if (result.role === "admin") {
+      navigate("admin")
+    } else {
+      const redirect =
+        typeof sessionStorage !== "undefined"
+          ? sessionStorage.getItem("masterfilepro-post-auth-redirect")
+          : null
+      if (redirect) {
+        sessionStorage.removeItem("masterfilepro-post-auth-redirect")
+        navigate(redirect)
+      } else {
+        navigate("overview")
+      }
+    }
+  }
+
+  async function replaceDevice(deviceId: string) {
+    setReplacingDevice(deviceId)
+    setFeedback("")
+    try {
+      const result = await signInReplacingDevice({
+        email: values.email.trim(),
+        password: values.password,
+        removeDeviceId: deviceId,
+      })
+      completeSignIn(result)
+    } catch (error) {
+      if (error instanceof DeviceLimitError) {
+        setStatus("idle")
+        setDeviceLimit(error.devices)
+      } else {
+        setStatus("failed")
+        setFeedback(
+          error instanceof Error
+            ? error.message
+            : "Could not complete sign-in. Please try again.",
+        )
+      }
+    } finally {
+      setReplacingDevice("")
+    }
   }
 
   async function submit(event: FormEvent) {
@@ -327,48 +407,23 @@ export default function AuthPage({
           })
         : signIn({ email: values.email.trim(), password: values.password }))
 
-      setStatus("success")
-
-      const msg =
-        result?.message ||
-        (registration
-          ? "Account created successfully."
-          : "Successfully signed in.")
-
-      setFeedback(msg)
-
-      setValues((v) => ({ ...v, password: "", confirm: "" }))
-
-      notify(msg, "success")
-
-      if (!reset && result) {
-        if (onAuthSuccess) {
-          onAuthSuccess(result as UserAccount)
-        }
-
-        if ((result as UserAccount).role === "admin") {
-          navigate("admin")
-        } else {
-          const redirect =
-            typeof sessionStorage !== "undefined"
-              ? sessionStorage.getItem("masterfilepro-post-auth-redirect")
-              : null
-          if (redirect) {
-            sessionStorage.removeItem("masterfilepro-post-auth-redirect")
-            navigate(redirect)
-          } else {
-            navigate("overview")
-          }
-        }
-      }
+      completeSignIn(result as UserAccount)
     } catch (error) {
-      setStatus("failed")
+      if (error instanceof DeviceLimitError) {
+        setStatus("idle")
 
-      setFeedback(
-        error instanceof Error
-          ? error.message
-          : "Unable to connect. Please try again.",
-      )
+        setFeedback("")
+
+        setDeviceLimit(error.devices)
+      } else {
+        setStatus("failed")
+
+        setFeedback(
+          error instanceof Error
+            ? error.message
+            : "Unable to connect. Please try again.",
+        )
+      }
     }
   }
 
@@ -789,6 +844,76 @@ export default function AuthPage({
                     {feedback}
                   </div>
                 )}
+                {deviceLimit && (
+                  <div
+                    className="auth-device-limit"
+                    role="alert"
+                    style={{
+                      border: "1px solid var(--border)",
+                      background: "var(--surface)",
+                      borderRadius: "12px",
+                      padding: "14px",
+                      marginBottom: "14px",
+                      textAlign: "left",
+                    }}
+                  >
+                    <strong style={{ display: "block", fontSize: "14px" }}>
+                      You&apos;re signed in on 2 devices
+                    </strong>
+                    <p
+                      style={{
+                        margin: "4px 0 12px",
+                        fontSize: "12px",
+                        color: "var(--muted)",
+                      }}
+                    >
+                      Pro keeps two devices signed in at once. Choose one to
+                      replace with this machine — it is signed out immediately —
+                      or cancel.
+                    </p>
+                    <div style={{ display: "grid", gap: "8px" }}>
+                      {deviceLimit.map((device) => (
+                        <button
+                          key={device.id}
+                          type="button"
+                          className="secondary"
+                          disabled={!!replacingDevice}
+                          onClick={() => replaceDevice(device.id)}
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: "10px",
+                            padding: "10px 12px",
+                            textAlign: "left",
+                          }}
+                        >
+                          <span>
+                            <strong style={{ display: "block", fontSize: "13px" }}>
+                              {device.label}
+                            </strong>
+                            <span style={{ fontSize: "11px", color: "var(--muted)" }}>
+                              Last used {lastSeenLabel(device.lastSeenAt)}
+                            </span>
+                          </span>
+                          <span style={{ fontSize: "12px", color: "var(--accent-text)" }}>
+                            {replacingDevice === device.id ? "Replacing…" : "Replace"}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      className="text-button"
+                      disabled={!!replacingDevice}
+                      onClick={() => setDeviceLimit(null)}
+                      style={{ marginTop: "10px" }}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+                {!deviceLimit && (
                 <button
                   className="primary auth-submit"
                   disabled={
@@ -821,12 +946,13 @@ export default function AuthPage({
                     </>
                   )}
                 </button>
+                )}
               </fieldset>
             </form>
           )}
 
           {/* Google Sign-In below the submit button */}
-          {!reset && (
+          {!reset && !deviceLimit && (
             <div className="google-auth-section">
               <div className="auth-separator">
                 <span>or continue with</span>

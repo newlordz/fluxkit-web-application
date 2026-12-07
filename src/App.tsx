@@ -82,14 +82,18 @@ import {
   clearCurrentUser,
   getCurrentUser,
   getRegisteredAccounts,
+  listDevices,
+  removeDevice,
   saveCurrentUser,
   saveRegisteredAccounts,
   signOut,
+  signOutEverywhere,
   onAuthStateChanged,
   reconcileSessionWithServer,
   resendVerificationEmail,
   setBackupPassword,
   verifyEmail,
+  type LoginDeviceSummary,
   type UserAccount,
 } from "./authService"
 
@@ -595,6 +599,16 @@ function adoptVerifiedPayment(payment: any): boolean {
   return true
 }
 
+function deviceLastSeenLabel(iso: string): string {
+  const time = Date.parse(iso)
+  if (!Number.isFinite(time)) return "recently"
+  const days = Math.floor((Date.now() - time) / 86_400_000)
+  if (days <= 0) return "today"
+  if (days === 1) return "yesterday"
+  if (days < 30) return `${days} days ago`
+  return "over a month ago"
+}
+
 export default function App() {
   const notify = useNotify()
 
@@ -678,6 +692,42 @@ export default function App() {
     type: "success" | "error"
     text: string
   } | null>(null)
+
+  const [signOutAllConfirm, setSignOutAllConfirm] = useState(false)
+  const [signOutAllBusy, setSignOutAllBusy] = useState(false)
+
+  const [devices, setDevices] = useState<LoginDeviceSummary[] | null>(null)
+  const [deviceLimitInfo, setDeviceLimitInfo] = useState<{ pro: boolean; limit: number } | null>(null)
+  const [devicesBusy, setDevicesBusy] = useState(false)
+
+  useEffect(() => {
+    if (!currentUser) {
+      setDevices(null)
+      setDeviceLimitInfo(null)
+      return
+    }
+    let cancelled = false
+    listDevices().then((result) => {
+      if (cancelled || !result) return
+      setDevices(result.devices)
+      setDeviceLimitInfo({ pro: result.pro, limit: result.limit })
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [currentUser?.id])
+
+  const handleRemoveDevice = async (device: LoginDeviceSummary) => {
+    setDevicesBusy(true)
+    const result = await removeDevice(device.id)
+    setDevicesBusy(false)
+    if (result.ok) {
+      setDevices((current) => (current || []).filter((item) => item.id !== device.id))
+      notify(`${device.label} was signed out.`, "success")
+    } else {
+      notify(result.error || "Could not remove that device.", "error")
+    }
+  }
 
   const [verificationCode, setVerificationCode] = useState("")
   const [verificationBusy, setVerificationBusy] = useState(false)
@@ -2444,19 +2494,134 @@ export default function App() {
                         </form>
                       </div>
                     )}
-                    <button
-                      type="button"
-                      className="settings-signout-btn"
-                      onClick={() => {
-                        signOut()
-
-                        setCurrentUser(null)
-
-                        notify("Signed out of session.")
+                    {currentUser && (
+                      <div style={{ marginBottom: "16px" }}>
+                        <strong style={{ display: "block", fontSize: "13px", marginBottom: "4px" }}>
+                          Devices
+                        </strong>
+                        <p style={{ margin: "0 0 10px", fontSize: "12px", color: "var(--muted)" }}>
+                          {deviceLimitInfo?.pro
+                            ? `Pro keeps ${deviceLimitInfo.limit} devices signed in. Removing one signs it out immediately.`
+                            : "Browsers and phones that signed in to this account recently."}
+                        </p>
+                        {devices === null ? (
+                          <p style={{ margin: 0, fontSize: "12px", color: "var(--muted)" }}>
+                            Loading devices…
+                          </p>
+                        ) : devices.length === 0 ? (
+                          <p style={{ margin: 0, fontSize: "12px", color: "var(--muted)" }}>
+                            No devices recorded yet. They appear after your next sign-in.
+                          </p>
+                        ) : (
+                          <div style={{ display: "grid", gap: "8px" }}>
+                            {devices.map((device) => (
+                              <div
+                                key={device.id}
+                                style={{
+                                  display: "flex",
+                                  justifyContent: "space-between",
+                                  alignItems: "center",
+                                  gap: "10px",
+                                  padding: "10px 12px",
+                                  border: "1px solid var(--border)",
+                                  borderRadius: "10px",
+                                  background: "var(--surface)",
+                                }}
+                              >
+                                <span>
+                                  <strong style={{ display: "block", fontSize: "13px" }}>
+                                    {device.label}
+                                    {device.current ? " (this device)" : ""}
+                                  </strong>
+                                  <span style={{ fontSize: "11px", color: "var(--muted)" }}>
+                                    Last used {deviceLastSeenLabel(device.lastSeenAt)}
+                                    {device.maskedIp ? ` · ${device.maskedIp}` : ""}
+                                  </span>
+                                </span>
+                                {!device.current && (
+                                  <button
+                                    type="button"
+                                    className="secondary"
+                                    disabled={devicesBusy}
+                                    onClick={() => handleRemoveDevice(device)}
+                                    style={{ padding: "6px 10px", fontSize: "12px" }}
+                                  >
+                                    Remove
+                                  </button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    <div
+                      style={{
+                        display: "flex",
+                        gap: "10px",
+                        flexWrap: "wrap",
+                        alignItems: "center",
                       }}
                     >
-                      Sign out <LogOut size={13} />
-                    </button>
+                      <button
+                        type="button"
+                        className="settings-signout-btn"
+                        onClick={() => {
+                          signOut()
+
+                          setCurrentUser(null)
+
+                          notify("Signed out of session.")
+                        }}
+                      >
+                        Sign out <LogOut size={13} />
+                      </button>
+                      {!signOutAllConfirm ? (
+                        <button
+                          type="button"
+                          className="settings-signout-btn"
+                          onClick={() => setSignOutAllConfirm(true)}
+                        >
+                          Sign out of all devices <LogOut size={13} />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="settings-signout-btn"
+                          disabled={signOutAllBusy}
+                          onClick={async () => {
+                            setSignOutAllBusy(true)
+                            const ok = await signOutEverywhere()
+                            setSignOutAllBusy(false)
+                            setSignOutAllConfirm(false)
+                            setCurrentUser(null)
+                            notify(
+                              ok
+                                ? "Signed out on every device."
+                                : "Signed out here. The server could not be reached, so other devices may still be signed in.",
+                              ok ? "success" : "info",
+                            )
+                          }}
+                        >
+                          {signOutAllBusy ? "Signing out…" : "Yes, end every session"}
+                        </button>
+                      )}
+                      {signOutAllConfirm && (
+                        <button
+                          type="button"
+                          className="secondary"
+                          disabled={signOutAllBusy}
+                          onClick={() => setSignOutAllConfirm(false)}
+                        >
+                          Cancel
+                        </button>
+                      )}
+                    </div>
+                    {signOutAllConfirm && (
+                      <p style={{ fontSize: "12px", color: "var(--muted)", margin: "8px 0 0" }}>
+                        Ends every signed-in session for {currentUser.email}, including this one.
+                      </p>
+                    )}
                     {currentUser.provider === "google" && (
                       <div className="settings-backup-access">
                         <div className="settings-backup-heading">
