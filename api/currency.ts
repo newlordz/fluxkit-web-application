@@ -1,7 +1,7 @@
 import { query } from "../server/_lib/db.ts"
 import { requireAdmin } from "../server/_lib/auth.ts"
 
-const DEFAULT_USD_TO_GHS_RATE = 11.78
+const DEFAULT_USD_TO_GHS_RATE = 11.91
 let baseCurrency = "USD"
 
 // In-memory cache for live market rate with 10-minute TTL

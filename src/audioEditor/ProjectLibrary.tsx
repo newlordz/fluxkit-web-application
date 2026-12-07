@@ -49,7 +49,7 @@ export default function ProjectLibrary({
       )}
       <ul>
         {projects.length === 0 && (
-          <li className="ae-empty">Nothing saved yet. Add an audio file to start.</li>
+          <li className="ae-empty">No saved projects yet. Add an audio file, then press Save — it will appear here.</li>
         )}
         {projects.map((project) => (
           <li key={project.id}>

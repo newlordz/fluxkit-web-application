@@ -45,7 +45,7 @@ const ACTIVE_CURRENCY_KEY = "masterfilepro-active-currency"
 
 const EXCHANGE_RATE_KEY = "masterfilepro-usd-ghs-rate"
 
-const DEFAULT_USD_TO_GHS_RATE = 15.5 // 1 USD = 15.50 Ghanaian Cedis (GH₵)
+const DEFAULT_USD_TO_GHS_RATE = 11.91 // 1 USD = 11.91 Ghanaian Cedis (GH₵), live market 2026-12-07
 
 export const CURRENCY_METADATA: Record<SupportedCurrency, CurrencyConfig> = {
   USD: {

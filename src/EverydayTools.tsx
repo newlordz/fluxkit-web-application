@@ -1094,21 +1094,39 @@ function UnitConverterTool() {
     if (category !== "currency") return
     let cancelled = false
     ;(async () => {
+      let next: RateTable | null = null
       try {
         const response = await fetch("https://open.er-api.com/v6/latest/USD")
         const data = (await response.json()) as { result?: string; rates?: Record<string, number> }
-        if (!cancelled && data.result === "success" && data.rates) {
-          const next: RateTable = { ...FALLBACK_RATES }
+        if (data.result === "success" && data.rates) {
+          next = { ...FALLBACK_RATES }
           for (const code of CURRENCIES) {
             const rate = data.rates[code]
             if (typeof rate === "number" && rate > 0) next[code] = rate
           }
-          setRates(next)
-          setRatesNote(`Live rates · ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`)
         }
-      } catch {
-        if (!cancelled) setRatesNote("Indicative rates (offline)")
+      } catch {}
+
+      // The app's own endpoint is same-origin, so it still answers when a
+      // third-party feed is blocked (ad-blockers, filtered networks).
+      let isLive = next !== null
+      if (!next) {
+        try {
+          const response = await fetch("/api/currency")
+          const data = (await response.json()) as { rate?: number }
+          if (typeof data.rate === "number" && data.rate > 0) {
+            next = { ...FALLBACK_RATES, GHS: data.rate }
+          }
+        } catch {}
       }
+
+      if (cancelled) return
+      if (next) setRates(next)
+      setRatesNote(
+        isLive
+          ? `Live rates · ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+          : "Approximate rates — live feed unavailable",
+      )
     })()
     return () => {
       cancelled = true

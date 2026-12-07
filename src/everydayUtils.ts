@@ -484,24 +484,24 @@ export const CURRENCIES = [
 
 export type RateTable = Record<string, number>
 
-/** Indicative rates per USD, used only when live rates cannot be fetched. */
+/** Rates per USD snapshotted 2026-12-07; only used when live rates cannot be fetched. */
 export const FALLBACK_RATES: RateTable = {
   USD: 1,
-  EUR: 0.92,
-  GBP: 0.79,
-  GHS: 15.4,
-  NGN: 1600,
-  ZAR: 18.2,
-  KES: 129,
-  INR: 86,
-  CAD: 1.38,
-  AUD: 1.52,
-  JPY: 155,
-  CNY: 7.2,
-  AED: 3.67,
-  CHF: 0.88,
-  BRL: 5.6,
-  MXN: 18.5,
+  EUR: 0.9242,
+  GBP: 0.7703,
+  GHS: 11.9066,
+  NGN: 1363.64,
+  ZAR: 17.4267,
+  KES: 130.2,
+  INR: 93.1553,
+  CAD: 1.4231,
+  AUD: 1.519,
+  JPY: 160.72,
+  CNY: 6.674,
+  AED: 3.6725,
+  CHF: 0.8529,
+  BRL: 5.7004,
+  MXN: 19.7658,
 }
 
 export function convertCurrency(

@@ -1060,9 +1060,11 @@ export default function AudioEditor({
           <button
             type="button"
             className="ae-ghost"
+            aria-expanded={libraryOpen}
             onClick={() => {
-              refreshStorage()
               setLibraryOpen(true)
+              void storeRef.current?.list().then(setSummaries).catch(() => undefined)
+              refreshStorage()
             }}
           >
             <FolderOpen size={16} /> Projects
@@ -1166,6 +1168,46 @@ export default function AudioEditor({
           </button>
         </div>
       </header>
+
+      {libraryOpen && (
+        <ProjectLibrary
+          projects={summaries}
+          onOpen={(id) => void openProject(id)}
+          onNew={() => {
+            const id = newId()
+            kindRef.current = "draft"
+            conflictRef.current = false
+            setConflictReload(false)
+            zoomTouchedRef.current = false
+            fittedRef.current = null
+            setProjectId(id)
+            writeLocal(LAST_KEY, id)
+            setProjectName("")
+            setHistory(newHistory({ clips: [] }))
+            setSources(new Map())
+            decodedRef.current = 0
+            createdAtRef.current = Date.now()
+            setRevision(0)
+            setSaveStatus("idle")
+            setSaveNote("")
+            stoppedRef.current = false
+            setReadOnly(false)
+            setLibraryOpen(false)
+          }}
+          onDelete={(id) => {
+            const store = storeRef.current
+            if (!store || readOnly) return
+            void store
+              .deleteProject(id)
+              .then(() => store.list())
+              .then(setSummaries)
+              .then(refreshStorage)
+          }}
+          onClose={() => setLibraryOpen(false)}
+          storage={storage}
+          storageNote="Projects stay in this browser. Clearing site data removes them."
+        />
+      )}
 
       {readOnly && (
         <div className="ae-readonly" role="status">
@@ -1395,46 +1437,6 @@ export default function AudioEditor({
             Cancel
           </button>
         </div>
-      )}
-
-      {libraryOpen && (
-        <ProjectLibrary
-          projects={summaries}
-          onOpen={(id) => void openProject(id)}
-          onNew={() => {
-            const id = newId()
-            kindRef.current = "draft"
-            conflictRef.current = false
-            setConflictReload(false)
-            zoomTouchedRef.current = false
-            fittedRef.current = null
-            setProjectId(id)
-            writeLocal(LAST_KEY, id)
-            setProjectName("")
-            setHistory(newHistory({ clips: [] }))
-            setSources(new Map())
-            decodedRef.current = 0
-            createdAtRef.current = Date.now()
-            setRevision(0)
-            setSaveStatus("idle")
-            setSaveNote("")
-            stoppedRef.current = false
-            setReadOnly(false)
-            setLibraryOpen(false)
-          }}
-          onDelete={(id) => {
-            const store = storeRef.current
-            if (!store || readOnly) return
-            void store
-              .deleteProject(id)
-              .then(() => store.list())
-              .then(setSummaries)
-              .then(refreshStorage)
-          }}
-          onClose={() => setLibraryOpen(false)}
-          storage={storage}
-          storageNote="Projects stay in this browser. Clearing site data removes them."
-        />
       )}
     </section>
   )
