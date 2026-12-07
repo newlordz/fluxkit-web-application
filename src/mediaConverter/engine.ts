@@ -1,7 +1,7 @@
 import type { FFmpeg } from "@ffmpeg/ffmpeg"
 
 const CORE_VERSION = "0.12.6"
-const CORE_BASE = `https://unpkg.com/@ffmpeg/core@${CORE_VERSION}/dist/umd`
+const CORE_BASE = `https://unpkg.com/@ffmpeg/core@${CORE_VERSION}/dist/esm`
 
 let instance: FFmpeg | null = null
 let loading: Promise<FFmpeg> | null = null
