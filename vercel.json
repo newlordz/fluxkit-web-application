@@ -5,7 +5,8 @@
   "framework": "vite",
   "functions": {
     "api/**/*.ts": {
-      "includeFiles": "{data,server,shared}/**"
+      "includeFiles": "{data,server,shared}/**",
+      "maxDuration": 30
     }
   },
   "rewrites": [

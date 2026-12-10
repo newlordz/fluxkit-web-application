@@ -121,8 +121,8 @@ test("Suite: server database pool resilience", async (t) => {
     assert.equal(cfg.idleTimeoutMillis, 8000)
     assert.equal(
       cfg.connectionTimeoutMillis,
-      5000,
-      "a failover still fits inside one invocation budget",
+      12000,
+      "covers the documented 3-9 s cold connect; one retry still fits the 30 s function budget",
     )
     assert.equal(cfg.connectionString, process.env.SUPABASE_DB_URL)
     assert.equal(

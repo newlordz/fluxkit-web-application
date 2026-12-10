@@ -24,7 +24,10 @@ function createPool(): Pool {
     ssl: { rejectUnauthorized: true, ca: supabaseCa },
     max: 2,
     idleTimeoutMillis: 8000,
-    connectionTimeoutMillis: 5000,
+    // The first pooled query after idle takes 3-9 s (cold Supabase compute).
+    // A 5 s cap turned that wake-up into failed sign-ins on 2026-12-10; wait
+    // it out and let the API route's maxDuration cover the extra time.
+    connectionTimeoutMillis: 12000,
   })
   // Supavisor closes idle connections without warning. An 'error' event with no
   // listener is thrown by the emitter and fails the whole invocation, rather
@@ -42,9 +45,12 @@ export function getPool(): Pool {
 
 // The pooler can hand back a socket it has already closed, so the first failure
 // of a request is retried against a rebuilt pool instead of reaching the user.
-function isStaleConnection(err: unknown): boolean {
+// A connect timeout also lands here: the pooler may still be waking, and one
+// discarded-pool retry gets through where the bare 5 s cap (2026-12-10 sign-in
+// outage) used to fail the request outright.
+export function isStaleConnection(err: unknown): boolean {
   const message = String((err as any)?.message || "")
-  return /connection terminated|server closed the connection unexpectedly|ECONNRESET|ETIMEDOUT|ssl connection has been closed|cannot execute a request during a aborted transaction/i.test(
+  return /connection terminated|server closed the connection unexpectedly|ECONNRESET|ETIMEDOUT|ssl connection has been closed|cannot execute a request during a aborted transaction|timeout exceeded when trying to connect/i.test(
     message,
   )
 }
